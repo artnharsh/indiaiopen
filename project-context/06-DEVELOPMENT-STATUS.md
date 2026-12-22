@@ -1,20 +1,20 @@
 # 06 - Development Status
 
 ## Current Milestone
-**Day 2 — Commit 3 Complete (Orders Module `M2`: Idempotency & State Machine)**
+**Day 1 Complete & Verified Live (`M1`, `/api/eval/actors`, `M2`, Migrations, Docker Postgres & Redis)**
 
 ## Completed Functionality
-- **Commit 1**: Project architecture, `project-context/`, `AGENTS.md`, Docker Compose, TypeScript/ESLint/Vitest tooling.
-- **Commit 2**: Migrations, env/logger/errors, PostgreSQL/Redis clients, JWT RBAC (`M1`), Fastify `/docs`, `/health`, and `POST /api/eval/actors`.
-- **Commit 3**:
-  - Order state machine (`src/modules/orders/orders.state-machine.ts`) enforcing `PLACED -> ACCEPTED -> READY -> PICKED_UP -> DELIVERED` + `CANCELLED` transitions, role/ownership checks, payment gating (`PLACED -> ACCEPTED`), and rider assignment requirement (`READY -> PICKED_UP`).
-  - Idempotent order creation (`POST /api/orders` with `Idempotency-Key` header + `pg_advisory_xact_lock` + payload hash conflict checks).
-  - Order retrieval (`GET /api/orders/:id`) and transactional status transition (`POST /api/orders/:id/status` with `FOR UPDATE` row locking, `riders.active_orders` release on terminal states, and decoupled `onOrderReady` hook).
-  - Unit tests (`tests/unit/orders.test.ts`): 15/15 total unit tests passing.
+- **Commit 1 (`3415161`)**: Project architecture, `project-context/`, `AGENTS.md`, Docker Compose, TypeScript/ESLint/Vitest tooling.
+- **Commit 2 (`6e28864`)**: Migrations, env/logger/errors, PostgreSQL/Redis clients, JWT RBAC (`M1`), Fastify `/docs`, `/health`, and `POST /api/eval/actors`.
+- **Commit 3 (`3be20e1`)**: Orders module (`M2`) — `POST /api/orders` (`Idempotency-Key` + advisory lock), `GET /api/orders/:id`, `POST /api/orders/:id/status` (strict state machine + payment gate).
+- **Day 1 Live Verification**:
+  - Made `docker-compose.yml` host ports configurable via `POSTGRES_PORT` / `REDIS_PORT` (avoiding collision with existing `5432`/`6379` services; local `.env` uses `5433`/`6380`).
+  - Started `tomato-postgres` and `tomato-redis` healthy containers and applied `001_initial_schema.sql` (`npm run migrate`).
+  - Verified live `/health` (`200`), `/docs/json` (`200`), `/api/eval/actors` (`201`), idempotent `/api/orders` replay (`201`, identical `id`), and `PAYMENT_REQUIRED` gate (`409`).
 
 ## Not Yet Implemented (Application Modules)
-- `M6`: HMAC-SHA256 payment webhook & replay protection (Commit 4)
-- `M3`: Redis GEO rider location store & 60s offline detection (Day 3)
+- `M6`: HMAC-SHA256 payment webhook & replay protection (Day 2)
+- `M3`: Redis GEO rider location store & 60s offline detection (Day 2)
 - `M4`: BullMQ async dispatch worker, 30s timeout cascade, atomic offer accept (Day 3)
 - `M5`: SSE live tracking & dynamic ETA (Day 4)
 - `M7`: AI support tool-calling & ops delay classifier (Day 4)
@@ -26,14 +26,12 @@
 ## Session Handover
 
 1. **What was accomplished**:
-   - Implemented the `orders` module (`M2`): `POST /api/orders`, `GET /api/orders/:id`, `POST /api/orders/:id/status`, strict state machine, and idempotency handling.
-   - Verified `npm run typecheck`, `npm run lint`, and `npm test` (3 test files, 15/15 unit tests passing).
+   - Completed all Day 1 deliverables (`M1`, `/api/eval/actors`, `M2`) and verified live PostgreSQL + Redis migrations and endpoint smoke checks.
 2. **What changed**:
-   - Added `src/modules/orders/orders.state-machine.ts`, `orders.service.ts`, `orders.routes.ts`, `tests/unit/orders.test.ts`, and wired `ordersRoutes` in `src/shared/http/app.ts`.
+   - Updated `docker-compose.yml` and `.env.example` with `POSTGRES_PORT` and `REDIS_PORT` overrides; created local gitignored `.env`; updated `project-context/` to align Day 1 vs Day 2–5 schedule.
 3. **Current implementation state**:
-   - `M1`, `/api/eval/actors`, and `M2` are complete and tested; ready for **Commit 3**.
+   - Build (`npm run build`), `typecheck`, `lint`, `test` (15/15 unit tests), `npm run migrate`, and live Postgres/Redis smoke checks all pass.
 4. **Known blockers**:
-   - None for Commit 4 (`M6` Payment Webhook).
+   - `LLM_API_KEY` needed before testing `M7` on Day 4.
 5. **What should happen next**:
-   - Commit **Commit 3**.
-   - Implement **Day 2 (Commit 4)**: `src/modules/payments/` (`POST /api/payments/webhook` with raw-body HMAC-SHA256 `X-Signature` verification, replay window, idempotent `payment_events` ledger, and atomic `PLACED -> ACCEPTED` transition).
+   - Commit the minor Day 1 verification/port-config update (if desired), then start **Day 2 (Commit 4)**: `M6` Payment Webhook (`POST /api/payments/webhook` HMAC-SHA256 verification, replay window, idempotency, `PLACED -> ACCEPTED`).

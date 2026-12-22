@@ -2,16 +2,17 @@
 
 > **Workflow**: Commit-by-commit development across **Days 1–4 (Build)** and **Day 5 (Testing, Simulator & Deployment)**.
 
-## Day 1 — Foundation, Auth, Eval & Core Skeleton
-- [x] **Commit 1 (Init)**: Architecture, `project-context/`, `AGENTS.md`, foundational TS/Docker/lint/test config
-- [x] **Commit 2**: Install deps, PostgreSQL schema migrations, env/logger/errors, Fastify app + `/docs`, JWT auth/RBAC (`M1`), and `POST /api/eval/actors`
+## Day 1 — Foundation, Auth, Eval, Orders & Live DB Verification
+- [x] **Commit 1 (`3415161`)**: Architecture, `project-context/`, `AGENTS.md`, foundational TS/Docker/lint/test config
+- [x] **Commit 2 (`6e28864`)**: Install deps, PostgreSQL schema migrations, env/logger/errors, Fastify + `/docs`, JWT auth/RBAC (`M1`), and `POST /api/eval/actors`
+- [x] **Commit 3 (`3be20e1`)**: Orders module (`POST /api/orders` with `Idempotency-Key`, `GET /api/orders/:id`, `POST /api/orders/:id/status`, strict state machine `M2`)
+- [x] **Day 1 Live Verification**: Configurable `docker-compose.yml` host ports, `npm run migrate`, and live Postgres/Redis smoke test
 
-## Day 2 — Orders, Idempotency & Payment Webhook
-- [x] **Commit 3**: Orders module (`POST /api/orders` with `Idempotency-Key`, `GET /api/orders/:id`, `POST /api/orders/:id/status`, strict state machine `M2`)
+## Day 2 — Payment Webhook & Rider Location Store
 - [ ] **Commit 4**: Payment webhook (`POST /api/payments/webhook` raw-body HMAC `X-Signature`, replay check, idempotent ledger, payment-gated `PLACED -> ACCEPTED` `M6`)
-
-## Day 3 — Rider Locations & Race-Safe Async Dispatch
 - [ ] **Commit 5**: Rider location ingestion (`POST /api/riders/:id/location` with Redis GEO + 60s `last_seen` offline detection `M3`)
+
+## Day 3 — Async Dispatch Worker & Race-Safe Acceptance
 - [ ] **Commit 6**: Async dispatch worker (BullMQ `src/worker.ts`), nearest-rider radius search, 30s timeout cascade, `GET /api/riders/:id/offers`, atomic `POST /api/riders/:id/offers/:offerId/accept` (`M4`)
 
 ## Day 4 — Live Tracking, AI Support & Rate Limiting
