@@ -19,9 +19,8 @@ const envSchema = z.object({
   DISPATCH_RADIUS_KM: z.coerce.number().positive().default(5),
   OFFER_TIMEOUT_SECONDS: z.coerce.number().int().positive().default(30),
   RIDER_OFFLINE_SECONDS: z.coerce.number().int().positive().default(60),
-  LLM_API_KEY: z.string().optional().default(''),
-  LLM_BASE_URL: z.string().optional().default('https://api.openai.com/v1'),
-  LLM_MODEL: z.string().optional().default('gpt-4o-mini'),
+  GEMINI_API_KEY: z.string().optional().default(''),
+  GEMINI_MODEL: z.string().optional().default('gemini-2.5-flash'),
 });
 
 export type Env = z.infer<typeof envSchema>;

@@ -32,6 +32,6 @@
 3. **Current implementation state**:
    - Build (`npm run build`), `typecheck`, `lint`, `test` (15/15 unit tests), `npm run migrate`, and live Postgres/Redis smoke checks all pass.
 4. **Known blockers**:
-   - `LLM_API_KEY` needed before testing `M7` on Day 4.
+   - `GEMINI_API_KEY` needed before testing live `M7` AI Support on Day 4.
 5. **What should happen next**:
    - Commit the minor Day 1 verification/port-config update (if desired), then start **Day 2 (Commit 4)**: `M6` Payment Webhook (`POST /api/payments/webhook` HMAC-SHA256 verification, replay window, idempotency, `PLACED -> ACCEPTED`).

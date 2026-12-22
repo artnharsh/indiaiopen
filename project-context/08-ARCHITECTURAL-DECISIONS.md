@@ -30,7 +30,7 @@
 - **Alternatives Considered**: Socket.IO / raw WebSockets.
 - **Reason**: Tracking is unidirectional (server -> customer), SSE works natively over HTTP without upgrade issues on reverse proxies/Render, and is directly listed in the required API contract.
 
-## ADR-007: OpenAI-Compatible SDK for Grounded AI Support (`M7`)
-- **Decision**: Use the `openai` SDK configured via `LLM_API_KEY`, `LLM_BASE_URL`, and `LLM_MODEL` environment variables.
-- **Alternatives Considered**: Hardcoding a single vendor SDK without base URL configurability.
-- **Reason**: Allows seamless switching between OpenAI (`gpt-4o-mini`), Gemini's OpenAI-compatible endpoint, Groq, or OpenRouter purely via `.env` without rewriting tool-calling orchestration.
+## ADR-007: Native Google Gemini SDK (`@google/genai`) for AI Support (`M7`)
+- **Decision**: Use Google's official `@google/genai` SDK (`GEMINI_API_KEY`, default model `gemini-2.5-flash`) with native function/tool calling for `POST /api/support/ask`.
+- **Alternatives Considered**: OpenAI SDK / multi-provider wrapper.
+- **Reason**: Project uses Gemini API exclusively; `@google/genai` provides direct, low-latency native tool calling and structured schema support without extra compatibility layers.

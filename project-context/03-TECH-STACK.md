@@ -17,7 +17,7 @@
 | Cache / GEO / PubSub | Redis (`ioredis`) | `GEOADD`/`GEOSEARCH` rider positions, 60s last-seen tracking, Pub/Sub for SSE |
 | Async Queue | BullMQ (`bullmq`) | Dispatch queue, delayed 30s offer timeout jobs, worker retries |
 | Auth | `jsonwebtoken` (or `@fastify/jwt`) | JWT signing/verification for `customer`, `restaurant`, `rider`, `admin` |
-| AI Support (M7) | `openai` SDK | Tool-calling client configurable via `LLM_API_KEY`, `LLM_BASE_URL`, `LLM_MODEL` |
+| AI Support (M7) | `@google/genai` | Native Google Gemini API client with grounded tool calling (`GEMINI_API_KEY`, `GEMINI_MODEL`) |
 | Logging | `pino` (built into Fastify) | Structured JSON logging |
 | Testing | `vitest` | Unit tests and parallel concurrency integration tests (`G1`) |
 | Linting / Formatting | `eslint` + `prettier` | Code quality and consistent formatting |
