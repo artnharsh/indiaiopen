@@ -7,7 +7,7 @@
 - [x] **Commit 2**: Install deps, PostgreSQL schema migrations, env/logger/errors, Fastify app + `/docs`, JWT auth/RBAC (`M1`), and `POST /api/eval/actors`
 
 ## Day 2 — Orders, Idempotency & Payment Webhook
-- [ ] **Commit 3**: Orders module (`POST /api/orders` with `Idempotency-Key`, `GET /api/orders/:id`, `POST /api/orders/:id/status`, strict state machine `M2`)
+- [x] **Commit 3**: Orders module (`POST /api/orders` with `Idempotency-Key`, `GET /api/orders/:id`, `POST /api/orders/:id/status`, strict state machine `M2`)
 - [ ] **Commit 4**: Payment webhook (`POST /api/payments/webhook` raw-body HMAC `X-Signature`, replay check, idempotent ledger, payment-gated `PLACED -> ACCEPTED` `M6`)
 
 ## Day 3 — Rider Locations & Race-Safe Async Dispatch

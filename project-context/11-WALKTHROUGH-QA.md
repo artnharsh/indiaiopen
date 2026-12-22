@@ -58,3 +58,14 @@
   - **A**: Evaluation tests and the simulator spawn 100+ riders and 200+ customers/restaurants in one request. `UNNEST($1::uuid[], ...)` creates all rows in 1 round-trip per table inside one transaction instead of hundreds of sequential queries.
 - **Q: Why put `uq_dispatch_offers_accepted_order` (`UNIQUE (order_id) WHERE status = 'ACCEPTED'`) and `CHECK (active_orders <= capacity)` directly in Postgres?**
   - **A**: Even if application code or Redis ever experiences a race or retry edge case, the database engine itself physically prevents a second accepted offer for the same order or an over-capacity rider from ever committing.
+
+### Commit 3: Orders Module, State Machine & Idempotency (`M2`)
+- **What was built**:
+  - `src/modules/orders/orders.state-machine.ts`: Declarative transition table (`PLACED -> ACCEPTED -> READY -> PICKED_UP -> DELIVERED`, plus `CANCELLED`), role & ownership guards, payment gate (`ACCEPTED` requires `payment_status === 'SUCCEEDED'`), and rider gate (`PICKED_UP` requires `rider_id !== null`).
+  - `src/modules/orders/orders.service.ts`: Idempotent `createOrderIdempotent` using PostgreSQL `pg_advisory_xact_lock(hashtext(actorId:key))` + `idempotency_keys` table; transactional `transitionOrderStatus` using `SELECT ... FOR UPDATE`; automatic `riders.active_orders` decrement on `DELIVERED`/`CANCELLED`; and decoupled `OrderServiceHooks.onOrderReady` callback.
+  - `src/modules/orders/orders.routes.ts`: `POST /api/orders`, `GET /api/orders/:id`, `POST /api/orders/:id/status` wired in `src/shared/http/app.ts`.
+- **Why**: Guarantees zero duplicate orders on client retries or concurrent identical requests, and prevents illegal status jumps or unpaid orders from entering dispatch.
+- **Q: How do you handle two concurrent `POST /api/orders` requests arriving simultaneously with the same `Idempotency-Key`?**
+  - **A**: Inside the PostgreSQL transaction, `createOrderIdempotent` acquires `pg_advisory_xact_lock(hashtext(actorId + ':' + key))` before querying `idempotency_keys`. Request B waits milliseconds for Request A to commit, then reads the stored `idempotency_keys` row, verifies the SHA-256 `request_hash` matches (returning `409 IDEMPOTENCY_CONFLICT` if payloads differ), and returns the exact same `201` order JSON without creating a duplicate order.
+- **Q: Why use a `onOrderReady` hook in `transitionOrderStatus` instead of running dispatch directly there?**
+  - **A**: Keeping `orders` decoupled from `dispatch` preserves modular boundaries and guarantees dispatch is queued asynchronously via BullMQ in `src/worker.ts` rather than inside the HTTP request lifecycle.

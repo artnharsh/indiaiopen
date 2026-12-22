@@ -1,10 +1,12 @@
 # 10 - Next Steps
 
 ## Immediate Next Steps
-1. **Commit 2**: Stage and commit the Day 1 foundation (`migrations/`, `scripts/migrate.ts`, `src/config/`, `src/shared/`, `src/modules/eval/`, `src/server.ts`, `tests/unit/`, `package-lock.json`, `project-context/`).
-2. **Start Day 2 — Commit 3 (`M2` Orders & State Machine)**:
-   - Implement `src/modules/orders/` (`orders.service.ts`, `orders.routes.ts`, `orders.state-machine.ts`).
-   - Support `POST /api/orders` with `Idempotency-Key` header (atomic `idempotency_keys` lookup/insert + request hash mismatch check).
-   - Support `GET /api/orders/:id` (RBAC scoped to owning customer/restaurant/assigned rider/admin, returning `id`, `status`, `total`).
-   - Support `POST /api/orders/:id/status` enforcing legal transitions (`PLACED -> ACCEPTED -> READY -> PICKED_UP -> DELIVERED`, cancellation rules, and payment gating).
-   - Add unit tests for order state machine and idempotency, update `11-WALKTHROUGH-QA.md`, and stop at **Commit 3**.
+1. **Commit 3**: Commit the Orders module (`M2`), unit tests, and updated `project-context/` docs.
+2. **Continue Day 2 — Commit 4 (`M6` Payment Webhook)**:
+   - Configure raw body preservation on `/api/payments/webhook` in Fastify so HMAC-SHA256 is computed over exact raw request bytes (`"<t>.<raw body>"`).
+   - Implement `src/modules/payments/` (`POST /api/payments/webhook`):
+     - Parse `X-Signature: t=<unix seconds>,v1=<hex>`.
+     - Verify timestamp within `PAYMENT_WEBHOOK_TOLERANCE_SECONDS` and constant-time `crypto.timingSafeEqual` against `PAYMENT_WEBHOOK_SECRET`.
+     - Deduplicate via `payment_events` primary key (`event_id`) inside a transaction.
+     - On `payment.succeeded`, verify order exists and atomically update `payment_status = 'SUCCEEDED'` and advance `PLACED -> ACCEPTED` + append `order_events`.
+   - Add unit tests for valid signatures, tampered bodies, wrong secrets, stale timestamps, and duplicate replays; update `11-WALKTHROUGH-QA.md` and stop at **Commit 4**.

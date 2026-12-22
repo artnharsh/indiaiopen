@@ -13,11 +13,14 @@ import type { Env } from '../../config/env.js';
 import { AppError, formatErrorResponse } from '../errors/app-error.js';
 import { buildLoggerOptions } from '../logger/logger.js';
 import { evalRoutes } from '../../modules/eval/eval.routes.js';
+import { ordersRoutes } from '../../modules/orders/orders.routes.js';
+import type { OrderServiceHooks } from '../../modules/orders/orders.service.js';
 
 export interface AppDependencies {
   env: Env;
   pool: Pool;
   redis: Redis;
+  orderHooks?: OrderServiceHooks;
 }
 
 export async function buildApp(deps: AppDependencies): Promise<FastifyInstance> {
@@ -116,6 +119,13 @@ export async function buildApp(deps: AppDependencies): Promise<FastifyInstance> 
     prefix: '/api/eval',
     env: deps.env,
     pool: deps.pool,
+  });
+
+  await app.register(ordersRoutes, {
+    prefix: '/api/orders',
+    env: deps.env,
+    pool: deps.pool,
+    hooks: deps.orderHooks,
   });
 
   return app;
