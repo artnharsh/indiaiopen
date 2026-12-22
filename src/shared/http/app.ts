@@ -1,0 +1,122 @@
+import Fastify, { type FastifyInstance } from 'fastify';
+import swagger from '@fastify/swagger';
+import swaggerUi from '@fastify/swagger-ui';
+import {
+  jsonSchemaTransform,
+  serializerCompiler,
+  validatorCompiler,
+  type ZodTypeProvider,
+} from 'fastify-type-provider-zod';
+import type { Pool } from 'pg';
+import type { Redis } from 'ioredis';
+import type { Env } from '../../config/env.js';
+import { AppError, formatErrorResponse } from '../errors/app-error.js';
+import { buildLoggerOptions } from '../logger/logger.js';
+import { evalRoutes } from '../../modules/eval/eval.routes.js';
+
+export interface AppDependencies {
+  env: Env;
+  pool: Pool;
+  redis: Redis;
+}
+
+export async function buildApp(deps: AppDependencies): Promise<FastifyInstance> {
+  const app = Fastify({
+    logger: buildLoggerOptions(deps.env),
+    requestIdHeader: 'x-request-id',
+  }).withTypeProvider<ZodTypeProvider>();
+
+  app.setValidatorCompiler(validatorCompiler);
+  app.setSerializerCompiler(serializerCompiler);
+
+  await app.register(swagger, {
+    openapi: {
+      openapi: '3.0.3',
+      info: {
+        title: 'Tomato Live API',
+        description: 'Order dispatch and live tracking backend',
+        version: '0.1.0',
+      },
+      components: {
+        securitySchemes: {
+          bearerAuth: {
+            type: 'http',
+            scheme: 'bearer',
+            bearerFormat: 'JWT',
+          },
+        },
+      },
+    },
+    transform: jsonSchemaTransform,
+  });
+
+  await app.register(swaggerUi, {
+    routePrefix: '/docs',
+  });
+
+  app.setErrorHandler((error, request, reply) => {
+    if (error instanceof AppError) {
+      return reply
+        .status(error.statusCode)
+        .send(formatErrorResponse(error.code, error.message, request.id, error.details));
+    }
+
+    const fastifyErr = error as { statusCode?: number; validation?: unknown; message: string };
+    if (fastifyErr.validation || fastifyErr.statusCode === 400) {
+      return reply
+        .status(400)
+        .send(
+          formatErrorResponse(
+            'VALIDATION_ERROR',
+            fastifyErr.message || 'Request validation failed',
+            request.id,
+            fastifyErr.validation,
+          ),
+        );
+    }
+
+    if (fastifyErr.statusCode && fastifyErr.statusCode >= 400 && fastifyErr.statusCode < 500) {
+      return reply
+        .status(fastifyErr.statusCode)
+        .send(formatErrorResponse('REQUEST_ERROR', fastifyErr.message, request.id));
+    }
+
+    request.log.error({ err: error }, 'Unhandled request error');
+    return reply
+      .status(500)
+      .send(formatErrorResponse('INTERNAL_SERVER_ERROR', 'An unexpected error occurred', request.id));
+  });
+
+  app.setNotFoundHandler((request, reply) => {
+    return reply
+      .status(404)
+      .send(
+        formatErrorResponse(
+          'NOT_FOUND',
+          `Route ${request.method} ${request.url} not found`,
+          request.id,
+        ),
+      );
+  });
+
+  app.get('/health', async (_request, reply) => {
+    try {
+      await deps.pool.query('SELECT 1');
+      await deps.redis.ping();
+      return { status: 'ok', postgres: 'ok', redis: 'ok' };
+    } catch (err) {
+      return reply.status(503).send({
+        status: 'degraded',
+        message: err instanceof Error ? err.message : 'Dependency check failed',
+      });
+    }
+  });
+
+  await app.register(evalRoutes, {
+    prefix: '/api/eval',
+    env: deps.env,
+    pool: deps.pool,
+  });
+
+  return app;
+}

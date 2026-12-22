@@ -45,3 +45,16 @@
 - **Why**: Establishes strict module boundaries, single-process/worker separation, and cross-session AI memory before writing application code, preventing premature coupling or ad-hoc architectural drift.
 - **Q: Why use a single repo with two entrypoints (`server.ts` and `worker.ts`) instead of microservices?**
   - **A**: Microservices add network hops, distributed transactions, and deployment friction on a 4-day build. Two entrypoints in one modular monolith satisfy the async queue requirement cleanly while sharing domain types, DB migrations, and Redis configuration.
+
+### Commit 2: Database Schema, Shared Core, Auth/RBAC, OpenAPI `/docs` & `/api/eval/actors`
+- **What was built**:
+  - `migrations/001_initial_schema.sql` and `scripts/migrate.ts`: PostgreSQL DDL for `users`, `restaurants`, `riders`, `orders`, `idempotency_keys`, `payment_events`, `dispatch_offers` (with partial unique index `uq_dispatch_offers_accepted_order`), and `order_events`.
+  - `src/config/env.ts`: Fail-fast Zod environment validation.
+  - `src/shared/errors/app-error.ts` & `src/shared/http/app.ts`: `AppError` class, single consistent JSON error envelope across validation/404/domain/500 errors, and OpenAPI Swagger UI at `/docs`.
+  - `src/shared/auth/jwt.ts`: JWT signing/verification and Fastify RBAC hooks (`createAuthenticateHook`, `requireRoles`, `assertActorOrAdmin`).
+  - `src/modules/eval/`: `POST /api/eval/actors` gated by `ENABLE_EVAL_HOOKS`, inserting actors via batch `UNNEST` in a single transaction.
+- **Why**: Establishes database constraints (like `active_orders <= capacity` and `uq_dispatch_offers_accepted_order`) at the schema layer from Day 1, and isolates validation, error formatting, and JWT auth in `src/shared/` so every module reuses them cleanly.
+- **Q: Why batch insert eval actors using PostgreSQL `UNNEST` instead of inserting row-by-row in a loop?**
+  - **A**: Evaluation tests and the simulator spawn 100+ riders and 200+ customers/restaurants in one request. `UNNEST($1::uuid[], ...)` creates all rows in 1 round-trip per table inside one transaction instead of hundreds of sequential queries.
+- **Q: Why put `uq_dispatch_offers_accepted_order` (`UNIQUE (order_id) WHERE status = 'ACCEPTED'`) and `CHECK (active_orders <= capacity)` directly in Postgres?**
+  - **A**: Even if application code or Redis ever experiences a race or retry edge case, the database engine itself physically prevents a second accepted offer for the same order or an over-capacity rider from ever committing.

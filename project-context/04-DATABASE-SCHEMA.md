@@ -1,6 +1,6 @@
 # 04 - Database Schema
 
-> **Status**: Planned design (no migrations applied yet; exact DDL will be finalized in Day 1 migrations).
+> **Status**: PostgreSQL DDL implemented in `migrations/001_initial_schema.sql` and applied via `scripts/migrate.ts` (`npm run migrate`). Redis structures are planned for Day 3 (`M3`/`M4`).
 
 ## Relational Tables (PostgreSQL)
 

@@ -4,7 +4,7 @@
 
 ## Day 1 — Foundation, Auth, Eval & Core Skeleton
 - [x] **Commit 1 (Init)**: Architecture, `project-context/`, `AGENTS.md`, foundational TS/Docker/lint/test config
-- [ ] **Commit 2**: Install deps, PostgreSQL schema migrations, env/logger/errors, Fastify app + `/docs`, JWT auth/RBAC (`M1`), and `POST /api/eval/actors`
+- [x] **Commit 2**: Install deps, PostgreSQL schema migrations, env/logger/errors, Fastify app + `/docs`, JWT auth/RBAC (`M1`), and `POST /api/eval/actors`
 
 ## Day 2 — Orders, Idempotency & Payment Webhook
 - [ ] **Commit 3**: Orders module (`POST /api/orders` with `Idempotency-Key`, `GET /api/orders/:id`, `POST /api/orders/:id/status`, strict state machine `M2`)

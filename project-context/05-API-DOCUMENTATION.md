@@ -1,6 +1,6 @@
 # 05 - API Documentation
 
-> **Status**: Contract defined from project specification; routes are **not yet implemented**. OpenAPI UI will be served at `GET /docs`.
+> **Status**: `/health`, `/docs`, and `POST /api/eval/actors` are implemented. Remaining routes (`orders`, `payments`, `riders`, `tracking`, `support`) are planned for Days 2–4.
 
 ## Global Conventions
 - **Authentication**: `Authorization: Bearer <jwt>` (`customer`, `restaurant`, `rider`, `admin`).
