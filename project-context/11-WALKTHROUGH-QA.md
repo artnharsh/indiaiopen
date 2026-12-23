@@ -69,3 +69,12 @@
   - **A**: Inside the PostgreSQL transaction, `createOrderIdempotent` acquires `pg_advisory_xact_lock(hashtext(actorId + ':' + key))` before querying `idempotency_keys`. Request B waits milliseconds for Request A to commit, then reads the stored `idempotency_keys` row, verifies the SHA-256 `request_hash` matches (returning `409 IDEMPOTENCY_CONFLICT` if payloads differ), and returns the exact same `201` order JSON without creating a duplicate order.
 - **Q: Why use a `onOrderReady` hook in `transitionOrderStatus` instead of running dispatch directly there?**
   - **A**: Keeping `orders` decoupled from `dispatch` preserves modular boundaries and guarantees dispatch is queued asynchronously via BullMQ in `src/worker.ts` rather than inside the HTTP request lifecycle.
+
+### Commit 4: Signed Payment Webhook & Idempotent Order Acceptance (`M6`)
+- **What was built**:
+  - `src/modules/payments/payments.routes.ts`: Scoped custom JSON content parser inside `/api/payments` preserving exact `rawBody` bytes before JSON parsing.
+  - `src/modules/payments/payments.signature.ts`: Parses `X-Signature: t=<unix seconds>,v1=<hex>`, enforces `PAYMENT_WEBHOOK_TOLERANCE_SECONDS` replay window, and compares `HMAC-SHA256(secret, "<t>.<rawBody>")` using `crypto.timingSafeEqual`.
+  - `src/modules/payments/payments.service.ts`: Locks the target order row (`FOR UPDATE`), deduplicates via `payment_events (event_id)` (`ON CONFLICT DO NOTHING`), sets `payment_status = 'SUCCEEDED'`, and atomically transitions `PLACED -> ACCEPTED` without regressing orders already past `PLACED`.
+- **Why**: Parsing and re-stringifying JSON changes whitespace/key ordering and breaks HMAC signatures. Preserving raw bytes only on the webhook plugin keeps other routes fast while ensuring exact signature verification and protection against forged or replayed webhooks.
+- **Q: How do you prevent forged, replayed, and duplicate payment webhooks?**
+  - **A**: Three layers: (1) constant-time `timingSafeEqual` over `HMAC-SHA256(PAYMENT_WEBHOOK_SECRET, "<t>.<rawBody>")` rejects any forged or modified payload (`401`); (2) rejecting timestamps outside `±300s` (`WEBHOOK_TIMESTAMP_EXPIRED`) blocks old captured signatures from being replayed; (3) `payment_events.event_id` primary key + `ON CONFLICT DO NOTHING` ensures duplicate deliveries within the window are acknowledged idempotently without double-processing or regressing order status.

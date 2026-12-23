@@ -9,7 +9,7 @@
 - [x] **Day 1 Live Verification**: Configurable `docker-compose.yml` host ports, `npm run migrate`, and live Postgres/Redis smoke test
 
 ## Day 2 — Payment Webhook & Rider Location Store
-- [ ] **Commit 4**: Payment webhook (`POST /api/payments/webhook` raw-body HMAC `X-Signature`, replay check, idempotent ledger, payment-gated `PLACED -> ACCEPTED` `M6`)
+- [x] **Commit 4**: Payment webhook (`POST /api/payments/webhook` raw-body HMAC `X-Signature`, replay check, idempotent ledger, payment-gated `PLACED -> ACCEPTED` `M6`)
 - [ ] **Commit 5**: Rider location ingestion (`POST /api/riders/:id/location` with Redis GEO + 60s `last_seen` offline detection `M3`)
 
 ## Day 3 — Async Dispatch Worker & Race-Safe Acceptance

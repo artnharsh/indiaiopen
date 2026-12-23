@@ -1,6 +1,6 @@
 # 05 - API Documentation
 
-> **Status**: `/health`, `/docs`, `POST /api/eval/actors`, and `/api/orders*` are implemented. Remaining routes (`payments`, `riders`, `tracking`, `support`) are planned for Commits 4–9.
+> **Status**: `/health`, `/docs`, `POST /api/eval/actors`, `/api/orders*`, and `POST /api/payments/webhook` are implemented. Remaining routes (`riders`, `tracking`, `support`) are planned for Commits 5–8.
 
 ## Global Conventions
 - **Authentication**: `Authorization: Bearer <jwt>` (`customer`, `restaurant`, `rider`, `admin`).

@@ -14,6 +14,7 @@ import { AppError, formatErrorResponse } from '../errors/app-error.js';
 import { buildLoggerOptions } from '../logger/logger.js';
 import { evalRoutes } from '../../modules/eval/eval.routes.js';
 import { ordersRoutes } from '../../modules/orders/orders.routes.js';
+import { paymentsRoutes } from '../../modules/payments/payments.routes.js';
 import type { OrderServiceHooks } from '../../modules/orders/orders.service.js';
 
 export interface AppDependencies {
@@ -123,6 +124,13 @@ export async function buildApp(deps: AppDependencies): Promise<FastifyInstance> 
 
   await app.register(ordersRoutes, {
     prefix: '/api/orders',
+    env: deps.env,
+    pool: deps.pool,
+    hooks: deps.orderHooks,
+  });
+
+  await app.register(paymentsRoutes, {
+    prefix: '/api/payments',
     env: deps.env,
     pool: deps.pool,
     hooks: deps.orderHooks,
