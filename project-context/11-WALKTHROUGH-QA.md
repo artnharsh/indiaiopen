@@ -93,3 +93,12 @@
 - **Why**: Keeps HTTP `POST /api/orders/:id/status` fast and non-blocking, persists 30s offer timers reliably in Redis/BullMQ across restarts, and guarantees zero double assignment or over-capacity under heavy parallel dispatch.
 - **Q: Under high burst load (e.g. 300 orders ready at once across 100 riders), why do you reserve capacity against pending offers using `FOR UPDATE OF r SKIP LOCKED` instead of offering all 300 orders to the single nearest rider?**
   - **A**: Offering every parallel order to the exact same nearest rider causes 299 orders to sit idle waiting 30s for timeout cascades. Accounting for `(active_orders + pending_offers) < capacity` with `SKIP LOCKED` spreads concurrent offers immediately across distinct nearby riders without blocking parallel workers.
+
+### Commit 7: SSE Live Tracking & Dynamic ETA (`M5`)
+- **What was built**:
+  - `src/modules/tracking/tracking.eta.ts`: `haversineDistanceKm` and stage-aware `computeOrderEtaSeconds` (accounting for prep stage, rider-to-restaurant pickup leg, and rider-to-customer drop-off leg).
+  - `src/modules/tracking/tracking.service.ts`: `getOrderTrackingSnapshot`, `publishOrderTrackingUpdate`, and `publishTrackingForRiderMovement` pushing JSON frames to Redis Pub/Sub channel `order:track:{orderId}`.
+  - `src/modules/tracking/tracking.routes.ts`: `GET /api/orders/:id/track` SSE route with RBAC ownership enforcement, `X-Accel-Buffering: no`, dedicated `redis.duplicate()` subscriber, standard `data: <json>\n\n` framing, 15s heartbeats, and clean teardown on socket close.
+- **Why**: Using `redis.duplicate()` per SSE subscriber prevents blocking the shared command connection, `X-Accel-Buffering: no` stops reverse proxies (Render/Nginx) from buffering SSE frames, and standard `data:` framing guarantees compatibility with any `EventSource` or streaming client.
+- **Q: How does live rider movement avoid hammering PostgreSQL while still updating customer ETAs?**
+  - **A**: Every 5s ping updates Redis first (`GEOADD`/`ZADD`/`HSET`). `publishTrackingForRiderMovement` then runs a single indexed lookup on `orders (rider_id, status)` (`idx_orders_rider_status`); if the rider has no active `READY`/`PICKED_UP` orders, zero tracking events are published, and if they do, updated Haversine ETAs are pipelined straight to `order:track:{orderId}` via Redis Pub/Sub.

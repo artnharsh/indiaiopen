@@ -16,9 +16,9 @@
 - [x] **Commit 6**: Async dispatch worker (BullMQ `src/worker.ts`), nearest-rider radius search, 30s timeout cascade, `GET /api/riders/:id/offers`, atomic `POST /api/riders/:id/offers/:offerId/accept` (`M4`)
 
 ## Day 4 — Live Tracking, AI Support & Rate Limiting
-- [ ] **Commit 7**: Live tracking (`GET /api/orders/:id/track` SSE + Redis Pub/Sub + Haversine dynamic ETA `M5`)
+- [x] **Commit 7**: Live tracking (`GET /api/orders/:id/track` SSE + Redis Pub/Sub + Haversine dynamic ETA `M5`)
 - [ ] **Commit 8**: AI Support (`POST /api/support/ask` grounded tool-calling + ops delay-reason classification `M7`)
-- [ ] **Commit 9**: Redis-backed API rate limiting (Bonus) + Day 4 build freeze verification
+- [ ] **Commit 9**: Toggleable Redis-backed API rate limiting (`RATE_LIMIT_ENABLED`, Bonus) + Day 4 build freeze verification
 
 ## Day 5 — Testing, Simulator & Deployment
 - [ ] **Commit 10**: Integration & parallel dispatch race tests (`G1`)

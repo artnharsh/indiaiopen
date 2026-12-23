@@ -16,6 +16,7 @@ import { evalRoutes } from '../../modules/eval/eval.routes.js';
 import { ordersRoutes } from '../../modules/orders/orders.routes.js';
 import { paymentsRoutes } from '../../modules/payments/payments.routes.js';
 import { ridersRoutes } from '../../modules/riders/riders.routes.js';
+import { trackingRoutes } from '../../modules/tracking/tracking.routes.js';
 import type { RiderLocationHooks } from '../../modules/riders/riders.location.js';
 import type { OrderServiceHooks } from '../../modules/orders/orders.service.js';
 
@@ -130,6 +131,13 @@ export async function buildApp(deps: AppDependencies): Promise<FastifyInstance> 
     env: deps.env,
     pool: deps.pool,
     hooks: deps.orderHooks,
+  });
+
+  await app.register(trackingRoutes, {
+    prefix: '/api/orders',
+    env: deps.env,
+    pool: deps.pool,
+    redis: deps.redis,
   });
 
   await app.register(paymentsRoutes, {

@@ -3,6 +3,10 @@ import { createDbPool } from './shared/db/pool.js';
 import { createRedisClient } from './shared/redis/client.js';
 import { buildApp } from './shared/http/app.js';
 import { createDispatchQueue } from './modules/dispatch/dispatch.queue.js';
+import {
+  publishOrderTrackingUpdate,
+  publishTrackingForRiderMovement,
+} from './modules/tracking/tracking.service.js';
 
 async function main(): Promise<void> {
   const env = loadEnv();
@@ -17,6 +21,20 @@ async function main(): Promise<void> {
     orderHooks: {
       onOrderReady: async (orderId) => {
         await dispatchQueue.enqueueDispatchOrder(orderId);
+      },
+      onOrderStatusChanged: async (order) => {
+        await publishOrderTrackingUpdate(
+          pool,
+          redis,
+          order.id,
+          env.RIDER_OFFLINE_SECONDS,
+          'status',
+        );
+      },
+    },
+    riderLocationHooks: {
+      onRiderLocationUpdated: async (event) => {
+        await publishTrackingForRiderMovement(pool, redis, event);
       },
     },
   });

@@ -1,0 +1,141 @@
+import { describe, expect, it, vi } from 'vitest';
+import type { Pool } from 'pg';
+import type { Redis } from 'ioredis';
+import { loadEnv } from '../../src/config/env.js';
+import { signActorToken } from '../../src/shared/auth/jwt.js';
+import { buildApp } from '../../src/shared/http/app.js';
+import { computeOrderEtaSeconds } from '../../src/modules/tracking/tracking.eta.js';
+import {
+  orderTrackChannel,
+  publishTrackingForRiderMovement,
+} from '../../src/modules/tracking/tracking.service.js';
+
+const testEnv = loadEnv({
+  NODE_ENV: 'test',
+  DATABASE_URL: 'postgres://tomato:tomato@localhost:5432/tomato_live',
+  REDIS_URL: 'redis://localhost:6379',
+  JWT_SECRET: 'test-jwt-secret-at-least-16-chars',
+});
+
+describe('Live Tracking & Dynamic ETA (M5)', () => {
+  it('decreases ETA dynamically as rider moves closer to dropoff during PICKED_UP', () => {
+    const farEta = computeOrderEtaSeconds({
+      status: 'PICKED_UP',
+      restaurantLat: 12.9716,
+      restaurantLng: 77.5946,
+      deliveryLat: 12.9916,
+      deliveryLng: 77.6146,
+      riderLat: 12.9716,
+      riderLng: 77.5946,
+      hasRider: true,
+    });
+
+    const nearEta = computeOrderEtaSeconds({
+      status: 'PICKED_UP',
+      restaurantLat: 12.9716,
+      restaurantLng: 77.5946,
+      deliveryLat: 12.9916,
+      deliveryLng: 77.6146,
+      riderLat: 12.9896,
+      riderLng: 77.6126,
+      hasRider: true,
+    });
+
+    const deliveredEta = computeOrderEtaSeconds({
+      status: 'DELIVERED',
+      restaurantLat: 12.9716,
+      restaurantLng: 77.5946,
+      deliveryLat: 12.9916,
+      deliveryLng: 77.6146,
+      riderLat: 12.9916,
+      riderLng: 77.6146,
+      hasRider: true,
+    });
+
+    expect(farEta).toBeGreaterThan(nearEta);
+    expect(nearEta).toBeGreaterThan(0);
+    expect(deliveredEta).toBe(0);
+  });
+
+  it('publishes live location and updated ETA to Redis Pub/Sub for active rider orders', async () => {
+    const orderId = '11111111-1111-4111-8111-111111111111';
+    const riderId = '22222222-2222-4222-8222-222222222222';
+
+    const pool = {
+      query: vi.fn().mockResolvedValue({
+        rows: [
+          {
+            id: orderId,
+            status: 'PICKED_UP',
+            delivery_lat: 12.99,
+            delivery_lng: 77.61,
+            rest_lat: 12.97,
+            rest_lng: 77.59,
+          },
+        ],
+        rowCount: 1,
+      }),
+    } as unknown as Pool;
+
+    const pipeline = {
+      publish: vi.fn().mockReturnThis(),
+      exec: vi.fn().mockResolvedValue([]),
+    };
+    const redis = {
+      pipeline: vi.fn().mockReturnValue(pipeline),
+    } as unknown as Redis;
+
+    await publishTrackingForRiderMovement(pool, redis, {
+      riderId,
+      lat: 12.98,
+      lng: 77.60,
+      updatedAtMs: 1_700_000_000_000,
+    });
+
+    expect(pipeline.publish).toHaveBeenCalledWith(
+      orderTrackChannel(orderId),
+      expect.stringContaining('"type":"location"'),
+    );
+    expect(pipeline.exec).toHaveBeenCalledOnce();
+  });
+
+  it('rejects unauthorized SSE subscription for another customer order', async () => {
+    const orderId = '11111111-1111-4111-8111-111111111111';
+    const pool = {
+      query: vi.fn().mockResolvedValue({
+        rows: [
+          {
+            id: orderId,
+            customer_id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+            restaurant_id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+            rider_id: null,
+            status: 'ACCEPTED',
+            delivery_lat: 12.98,
+            delivery_lng: 77.6,
+            rest_lat: 12.97,
+            rest_lng: 77.59,
+            updated_at: new Date(),
+          },
+        ],
+        rowCount: 1,
+      }),
+    } as unknown as Pool;
+    const redis = { ping: vi.fn() } as unknown as Redis;
+    const app = await buildApp({ env: testEnv, pool, redis });
+
+    const otherToken = signActorToken(
+      { id: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc', role: 'customer' },
+      testEnv,
+    );
+
+    const res = await app.inject({
+      method: 'GET',
+      url: `/api/orders/${orderId}/track`,
+      headers: { authorization: `Bearer ${otherToken}` },
+    });
+    expect(res.statusCode).toBe(403);
+    expect(res.json().error.code).toBe('FORBIDDEN');
+
+    await app.close();
+  });
+});

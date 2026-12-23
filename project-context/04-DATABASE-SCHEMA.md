@@ -1,6 +1,6 @@
 # 04 - Database Schema
 
-> **Status**: PostgreSQL DDL implemented in `migrations/001_initial_schema.sql` (`npm run migrate`). Redis GEO/ZSET/Hash location keys (`riders:geo`, `riders:last_seen`, `rider:pos:{riderId}`) and BullMQ queue (`tomato:dispatch`) implemented. Redis Pub/Sub tracking channel is scheduled for Day 4 (`M5`).
+> **Status**: PostgreSQL DDL (`migrations/001_initial_schema.sql`), Redis GEO/ZSET/Hash location keys, BullMQ (`tomato:dispatch`), and Redis Pub/Sub (`order:track:{orderId}`) are all implemented.
 
 ## Relational Tables (PostgreSQL)
 

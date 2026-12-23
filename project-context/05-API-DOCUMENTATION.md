@@ -1,6 +1,6 @@
 # 05 - API Documentation
 
-> **Status**: `/health`, `/docs`, `POST /api/eval/actors`, `/api/orders*`, `POST /api/payments/webhook`, `/api/riders/:id/location`, `GET /api/riders/:id/offers`, and `POST /api/riders/:id/offers/:offerId/accept` are implemented. Remaining routes (`tracking`, `support`) are planned for Day 4.
+> **Status**: `/health`, `/docs`, `POST /api/eval/actors`, `/api/orders*`, `POST /api/payments/webhook`, `/api/riders/*`, and `GET /api/orders/:id/track` (SSE) are implemented. Remaining route: `POST /api/support/ask` (`Commit 8`).
 
 ## Global Conventions
 - **Authentication**: `Authorization: Bearer <jwt>` (`customer`, `restaurant`, `rider`, `admin`).
