@@ -9,23 +9,19 @@
 ## Mandatory Brief Walkthrough Questions (Tracked Across Implementation)
 
 ### Q1. How do you prevent double assignment (and over-capacity assignment)?
-- **Status**: Planned architecture (implementation scheduled for Day 3 — `M4`).
-- **Planned Answer** *(to be updated with exact SQL/Lua/code details once built)*:
-  - Defense-in-depth across **PostgreSQL** and **Redis**:
-    1. **PostgreSQL atomic conditional update + partial unique index**: Acceptance runs inside a single DB transaction (`BEGIN ... COMMIT`):
-       - `UPDATE dispatch_offers SET status = 'ACCEPTED', responded_at = NOW() WHERE id = $offerId AND rider_id = $riderId AND status = 'PENDING' AND expires_at > NOW()`
-       - `UPDATE orders SET rider_id = $riderId, assigned_at = NOW() WHERE id = $orderId AND rider_id IS NULL AND status = 'READY'`
-       - `UPDATE riders SET active_orders = active_orders + 1 WHERE id = $riderId AND active_orders < capacity`
-       - Plus a PostgreSQL partial unique index `UNIQUE (order_id) WHERE status = 'ACCEPTED'` on `dispatch_offers`.
-    2. If two riders race or a rider double-clicks, only one transaction can satisfy `rider_id IS NULL` and `active_orders < capacity`; any conflicting transaction sees `0` affected rows and rolls back cleanly with `409 Conflict`.
+- **Status**: Implemented in Commit 6 (`src/modules/dispatch/dispatch.service.ts`, `migrations/001_initial_schema.sql`).
+- **Answer**:
+  - **1. Offer-time concurrency control (`dispatchOrderToNearestRider`)**: Inside a PostgreSQL transaction, the worker locks the order (`FOR UPDATE`), filters nearby online riders using `SELECT ... FROM riders ... AND (r.active_orders + pending_cnt) < r.capacity FOR UPDATE OF r SKIP LOCKED`, and prevents duplicate pending offers with `uq_dispatch_offers_pending_order_rider`.
+  - **2. Acceptance-time ACID guard (`acceptDispatchOffer`)**: Runs inside a single database transaction locking the `dispatch_offers` row and `riders` row (`FOR UPDATE`), then executes:
+    - `UPDATE orders SET rider_id = $1 ... WHERE id = $2 AND status = 'READY' AND rider_id IS NULL` (returns `409 ORDER_ALREADY_ASSIGNED` if 0 rows affected).
+    - `UPDATE riders SET active_orders = active_orders + 1 WHERE id = $1 AND active_orders < capacity` (returns `409 RIDER_CAPACITY_EXCEEDED` if 0 rows affected, plus DB `CHECK (active_orders <= capacity)`).
+    - `UPDATE dispatch_offers SET status = 'ACCEPTED' ...` backed by PostgreSQL partial unique index `UNIQUE (order_id) WHERE status = 'ACCEPTED'`, and cancels sibling `PENDING` offers.
 
 ### Q2. What happens when a rider accepts after the 30-second timeout?
-- **Status**: Planned architecture (implementation scheduled for Day 3 — `M4`).
-- **Planned Answer** *(to be updated with exact job/transaction behavior once built)*:
-  - When the 30s BullMQ delayed `offer:timeout` job fires, it atomically marks `dispatch_offers.status = 'EXPIRED'` *only if* `status = 'PENDING'`, and cascades by re-enqueuing dispatch for the next nearest eligible rider.
-  - If the original rider sends `POST /api/riders/:id/offers/:offerId/accept` at `t = 31s`:
-    - Either the offer is already `EXPIRED` (or `expires_at <= NOW()` even in the millisecond before the worker runs), so the atomic `UPDATE ... WHERE status = 'PENDING' AND expires_at > NOW()` affects `0` rows.
-    - The endpoint returns a deterministic `409 Conflict` / `410 Gone` (`OFFER_EXPIRED`) error envelope, never mutating the order or incrementing `active_orders`.
+- **Status**: Implemented in Commit 6 (`src/modules/dispatch/dispatch.service.ts`, `src/modules/dispatch/dispatch.worker.ts`).
+- **Answer**:
+  - When an offer is created, BullMQ schedules a delayed `offer-timeout` job (`OFFER_TIMEOUT_SECONDS * 1000` ms = 30s). When it fires, `handleOfferTimeout` atomically runs `UPDATE dispatch_offers SET status = 'EXPIRED' WHERE id = $1 AND status = 'PENDING'` and re-enqueues `dispatch-order` if the order is still `READY` and unassigned, cascading to the next nearest eligible rider.
+  - If the original rider calls `POST /api/riders/:id/offers/:offerId/accept` after 30s — even in the millisecond before the worker job runs — `acceptDispatchOffer` checks both `offer.status === 'EXPIRED'` and `expires_at <= Date.now()`, marks the stale pending row `EXPIRED`, rolls back without touching `orders` or `riders`, and returns `409 OFFER_EXPIRED`.
 
 ### Q3. How do rider location writes scale (every 5 seconds)?
 - **Status**: Implemented in Commit 5 (`src/modules/riders/riders.location.ts`).
@@ -87,3 +83,13 @@
 - **Why**: Redis `GEO` + `ZSET` gives sub-millisecond writes for 5s GPS pings and fast radius queries, while batch `ZMSCORE` ensures riders silent `>= 60s` are excluded even before a background sweep removes them.
 - **Q: Why use a separate `riders:last_seen` sorted set alongside `riders:geo` instead of per-rider `TTL` keys?**
   - **A**: Redis `GEO` stores all members in a single sorted set (`riders:geo`), so individual geo members cannot have native per-member Redis TTLs. Pairing `riders:geo` with `riders:last_seen` (scored by millisecond timestamp) allows checking 50 geo candidates in one `ZMSCORE` call and range-pruning all stale riders in `O(log N + M)`.
+
+### Commit 6: BullMQ Async Dispatch Worker, 30s Timeout Cascade & Atomic Acceptance (`M4`)
+- **What was built**:
+  - `src/modules/dispatch/dispatch.queue.ts`: BullMQ `tomato:dispatch` producer (`dispatch-order` and delayed `offer-timeout`).
+  - `src/modules/dispatch/dispatch.worker.ts` & `src/worker.ts`: Separate worker process (`concurrency: 10`) + 15s offline rider pruning sweep.
+  - `src/modules/dispatch/dispatch.service.ts`: `dispatchOrderToNearestRider`, `handleOfferTimeout`, `getActiveRiderOffers`, and atomic `acceptDispatchOffer`.
+  - `src/modules/riders/riders.routes.ts` & `src/server.ts`: Added `GET /api/riders/:id/offers`, `POST /api/riders/:id/offers/:offerId/accept`, and wired `orderHooks.onOrderReady` to enqueue dispatch asynchronously.
+- **Why**: Keeps HTTP `POST /api/orders/:id/status` fast and non-blocking, persists 30s offer timers reliably in Redis/BullMQ across restarts, and guarantees zero double assignment or over-capacity under heavy parallel dispatch.
+- **Q: Under high burst load (e.g. 300 orders ready at once across 100 riders), why do you reserve capacity against pending offers using `FOR UPDATE OF r SKIP LOCKED` instead of offering all 300 orders to the single nearest rider?**
+  - **A**: Offering every parallel order to the exact same nearest rider causes 299 orders to sit idle waiting 30s for timeout cascades. Accounting for `(active_orders + pending_offers) < capacity` with `SKIP LOCKED` spreads concurrent offers immediately across distinct nearby riders without blocking parallel workers.

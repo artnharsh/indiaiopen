@@ -13,7 +13,7 @@
 - [x] **Commit 5**: Rider location ingestion (`POST /api/riders/:id/location` with Redis GEO + 60s `last_seen` offline detection `M3`)
 
 ## Day 3 — Async Dispatch Worker & Race-Safe Acceptance
-- [ ] **Commit 6**: Async dispatch worker (BullMQ `src/worker.ts`), nearest-rider radius search, 30s timeout cascade, `GET /api/riders/:id/offers`, atomic `POST /api/riders/:id/offers/:offerId/accept` (`M4`)
+- [x] **Commit 6**: Async dispatch worker (BullMQ `src/worker.ts`), nearest-rider radius search, 30s timeout cascade, `GET /api/riders/:id/offers`, atomic `POST /api/riders/:id/offers/:offerId/accept` (`M4`)
 
 ## Day 4 — Live Tracking, AI Support & Rate Limiting
 - [ ] **Commit 7**: Live tracking (`GET /api/orders/:id/track` SSE + Redis Pub/Sub + Haversine dynamic ETA `M5`)

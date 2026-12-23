@@ -1,13 +1,9 @@
 # 10 - Next Steps
 
-## Immediate Next Steps (Start of Day 3)
-1. **Commit 5**: Commit `M3` Rider Location Store, unit tests, and updated `project-context/` docs (completes Day 2).
-2. **Start Day 3 — Commit 6 (`M4` Async Dispatch & Race-Safe Acceptance)**:
-   - Implement `src/modules/dispatch/`:
-     - BullMQ queue producer (`dispatch:order` & delayed 30s `offer:timeout`) wired via `orderHooks.onOrderReady`.
-     - Worker entrypoint (`src/worker.ts`) processing dispatch jobs outside HTTP requests.
-     - Query `findNearbyOnlineRiders` -> filter PostgreSQL `riders` where `active_orders < capacity` -> insert 30s `PENDING` offer -> schedule 30s delayed timeout job.
-     - Timeout cascade: atomically transition `PENDING -> EXPIRED` (only if still `PENDING` and `expires_at <= NOW()`) and re-enqueue next eligible rider (excluding prior attempts).
-     - `GET /api/riders/:id/offers` returning `{"offers": [{"offer_id", "order_id"}]}` for active unexpired offers.
-     - `POST /api/riders/:id/offers/:offerId/accept`: single atomic transaction verifying `offer` (`PENDING`, unexpired), `order` (`READY`, `rider_id IS NULL`), `rider` (`active_orders < capacity`), claiming order & expiring sibling offers.
-   - Add unit tests for double-accept race & late accept after 30s timeout; update `11-WALKTHROUGH-QA.md` (marking Q1 and Q2 implemented!) and stop at **Commit 6**.
+## Immediate Next Steps (Start of Day 4)
+1. **Commit 6**: Commit `M4` Async Dispatch Worker, offer endpoints, unit tests, and updated `project-context/` docs (completes Day 3).
+2. **Start Day 4 — Commit 7 (`M5` Live Tracking & Dynamic ETA)**:
+   - Implement `src/modules/tracking/` (`tracking.service.ts`, `tracking.routes.ts`):
+     - `GET /api/orders/:id/track` (SSE stream) enforcing order ownership (`customer`, `admin`), sending immediate snapshot + ETA, subscribing to Redis Pub/Sub `order:track:{orderId}`, and sending periodic heartbeats.
+     - Wire `orderHooks.onOrderStatusChanged` and `riderLocationHooks.onRiderLocationUpdated` in `src/server.ts` and `src/worker.ts` so status updates, rider assignment, and 5s GPS pings dynamically recompute Haversine/speed-based ETA and broadcast over Redis Pub/Sub.
+3. **Day 4 — Commit 8 (`M7` Gemini AI Support & Delay Classifier)** + **Commit 9 (Bonus Rate Limiting)**.

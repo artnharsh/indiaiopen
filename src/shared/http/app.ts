@@ -142,8 +142,10 @@ export async function buildApp(deps: AppDependencies): Promise<FastifyInstance> 
   await app.register(ridersRoutes, {
     prefix: '/api/riders',
     env: deps.env,
+    pool: deps.pool,
     redis: deps.redis,
     locationHooks: deps.riderLocationHooks,
+    orderHooks: deps.orderHooks,
   });
 
   return app;

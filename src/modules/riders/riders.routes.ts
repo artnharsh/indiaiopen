@@ -1,5 +1,6 @@
 import type { FastifyPluginAsync } from 'fastify';
 import type { ZodTypeProvider } from 'fastify-type-provider-zod';
+import type { Pool } from 'pg';
 import type { Redis } from 'ioredis';
 import { z } from 'zod';
 import type { Env } from '../../config/env.js';
@@ -9,6 +10,8 @@ import {
   requireRoles,
 } from '../../shared/auth/jwt.js';
 import { AppError } from '../../shared/errors/app-error.js';
+import type { OrderServiceHooks } from '../orders/orders.service.js';
+import { acceptDispatchOffer, getActiveRiderOffers } from '../dispatch/dispatch.service.js';
 import {
   getRiderLocation,
   recordRiderLocation,
@@ -17,12 +20,19 @@ import {
 
 interface RidersRoutesOptions {
   env: Env;
+  pool: Pool;
   redis: Redis;
   locationHooks?: RiderLocationHooks;
+  orderHooks?: OrderServiceHooks;
 }
 
 const riderParamsSchema = z.object({
   id: z.string().uuid(),
+});
+
+const acceptOfferParamsSchema = z.object({
+  id: z.string().uuid(),
+  offerId: z.string().uuid(),
 });
 
 const updateLocationBodySchema = z.object({
@@ -36,6 +46,15 @@ const locationResponseSchema = z.object({
   lng: z.number(),
   online: z.boolean(),
   updated_at: z.string(),
+});
+
+const offersResponseSchema = z.object({
+  offers: z.array(
+    z.object({
+      offer_id: z.string().uuid(),
+      order_id: z.string().uuid(),
+    }),
+  ),
 });
 
 export const ridersRoutes: FastifyPluginAsync<RidersRoutesOptions> = async (fastify, opts) => {
@@ -98,6 +117,49 @@ export const ridersRoutes: FastifyPluginAsync<RidersRoutesOptions> = async (fast
         throw new AppError(404, 'RIDER_LOCATION_NOT_FOUND', 'No location recorded for rider');
       }
       return snapshot;
+    },
+  );
+
+  app.get(
+    '/:id/offers',
+    {
+      preHandler: [authenticate, requireRoles('rider', 'admin')],
+      schema: {
+        tags: ['riders'],
+        summary: 'List active pending dispatch offers for a rider',
+        security: [{ bearerAuth: [] }],
+        params: riderParamsSchema,
+        response: {
+          200: offersResponseSchema,
+        },
+      },
+    },
+    async (request) => {
+      assertActorOrAdmin(request.actor!, request.params.id);
+      const offers = await getActiveRiderOffers(opts.pool, request.params.id);
+      return { offers };
+    },
+  );
+
+  app.post(
+    '/:id/offers/:offerId/accept',
+    {
+      preHandler: [authenticate, requireRoles('rider', 'admin')],
+      schema: {
+        tags: ['riders'],
+        summary: 'Atomically accept a pending dispatch offer within rider capacity',
+        security: [{ bearerAuth: [] }],
+        params: acceptOfferParamsSchema,
+      },
+    },
+    async (request) => {
+      assertActorOrAdmin(request.actor!, request.params.id);
+      return acceptDispatchOffer(
+        opts.pool,
+        request.params.id,
+        request.params.offerId,
+        opts.orderHooks,
+      );
     },
   );
 };

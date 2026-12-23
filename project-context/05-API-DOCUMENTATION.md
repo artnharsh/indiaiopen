@@ -1,6 +1,6 @@
 # 05 - API Documentation
 
-> **Status**: `/health`, `/docs`, `POST /api/eval/actors`, `/api/orders*`, `POST /api/payments/webhook`, and `/api/riders/:id/location` are implemented. Remaining routes (rider offers, tracking, support) are planned for Days 3–4.
+> **Status**: `/health`, `/docs`, `POST /api/eval/actors`, `/api/orders*`, `POST /api/payments/webhook`, `/api/riders/:id/location`, `GET /api/riders/:id/offers`, and `POST /api/riders/:id/offers/:offerId/accept` are implemented. Remaining routes (`tracking`, `support`) are planned for Day 4.
 
 ## Global Conventions
 - **Authentication**: `Authorization: Bearer <jwt>` (`customer`, `restaurant`, `rider`, `admin`).
