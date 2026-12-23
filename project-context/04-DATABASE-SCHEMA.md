@@ -1,6 +1,6 @@
 # 04 - Database Schema
 
-> **Status**: PostgreSQL DDL implemented in `migrations/001_initial_schema.sql` and applied via `scripts/migrate.ts` (`npm run migrate`). Redis structures are planned for Day 3 (`M3`/`M4`).
+> **Status**: PostgreSQL DDL implemented in `migrations/001_initial_schema.sql` (`npm run migrate`). Redis GEO/ZSET/Hash location keys (`riders:geo`, `riders:last_seen`, `rider:pos:{riderId}`) implemented in `src/modules/riders/riders.location.ts`. Pub/Sub & BullMQ keys are scheduled for Days 3–4.
 
 ## Relational Tables (PostgreSQL)
 

@@ -15,6 +15,8 @@ import { buildLoggerOptions } from '../logger/logger.js';
 import { evalRoutes } from '../../modules/eval/eval.routes.js';
 import { ordersRoutes } from '../../modules/orders/orders.routes.js';
 import { paymentsRoutes } from '../../modules/payments/payments.routes.js';
+import { ridersRoutes } from '../../modules/riders/riders.routes.js';
+import type { RiderLocationHooks } from '../../modules/riders/riders.location.js';
 import type { OrderServiceHooks } from '../../modules/orders/orders.service.js';
 
 export interface AppDependencies {
@@ -22,6 +24,7 @@ export interface AppDependencies {
   pool: Pool;
   redis: Redis;
   orderHooks?: OrderServiceHooks;
+  riderLocationHooks?: RiderLocationHooks;
 }
 
 export async function buildApp(deps: AppDependencies): Promise<FastifyInstance> {
@@ -134,6 +137,13 @@ export async function buildApp(deps: AppDependencies): Promise<FastifyInstance> 
     env: deps.env,
     pool: deps.pool,
     hooks: deps.orderHooks,
+  });
+
+  await app.register(ridersRoutes, {
+    prefix: '/api/riders',
+    env: deps.env,
+    redis: deps.redis,
+    locationHooks: deps.riderLocationHooks,
   });
 
   return app;

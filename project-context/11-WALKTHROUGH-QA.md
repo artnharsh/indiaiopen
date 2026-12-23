@@ -28,13 +28,14 @@
     - The endpoint returns a deterministic `409 Conflict` / `410 Gone` (`OFFER_EXPIRED`) error envelope, never mutating the order or incrementing `active_orders`.
 
 ### Q3. How do rider location writes scale (every 5 seconds)?
-- **Status**: Planned architecture (implementation scheduled for Day 3 — `M3`).
-- **Planned Answer** *(to be updated with exact Redis pipeline/benchmarks once built)*:
-  - 5s GPS pings are **not** written to PostgreSQL. Instead, `POST /api/riders/:id/location` executes a single **Redis pipeline**:
-    - `GEOADD riders:geo <lng> <lat> <riderId>` — O(log N) in-memory geospatial index.
-    - `ZADD riders:last_seen <nowMs> <riderId>` — O(log N) activity index used to exclude riders silent `>= 60s`.
-    - `HSET rider:pos:<riderId>` — stores latest coordinates/timestamp for O(1) lookup by SSE ETA updates.
-  - At 1,000 active riders pinging every 5s (`200 writes/sec`), Redis processes this in sub-millisecond latency with zero relational table lock contention.
+- **Status**: Implemented in Commit 5 (`src/modules/riders/riders.location.ts`).
+- **Answer**:
+  - 5s GPS pings **never write to PostgreSQL**. `POST /api/riders/:id/location` executes a single batched **Redis pipeline** (`recordRiderLocation`):
+    - `GEOADD riders:geo <lng> <lat> <riderId>` — O(log N) geospatial index update.
+    - `ZADD riders:last_seen <nowMs> <riderId>` — O(log N) activity timestamp used to exclude riders silent `>= 60s`.
+    - `HSET rider:pos:<riderId> lat lng updated_at` + `EXPIRE 120s` — O(1) lookup for live SSE ETA updates with automatic TTL cleanup.
+  - Nearest-rider lookups (`findNearbyOnlineRiders`) use `GEOSEARCH ... BYRADIUS` followed by a single batch `ZMSCORE riders:last_seen` check, filtering out and lazily pruning any rider silent `>= 60s` (`ZREM` on `riders:geo` + `riders:last_seen`).
+  - Keeping GPS writes in Redis eliminates relational row lock contention and disk WAL amplification as rider counts scale.
 
 ---
 
@@ -78,3 +79,11 @@
 - **Why**: Parsing and re-stringifying JSON changes whitespace/key ordering and breaks HMAC signatures. Preserving raw bytes only on the webhook plugin keeps other routes fast while ensuring exact signature verification and protection against forged or replayed webhooks.
 - **Q: How do you prevent forged, replayed, and duplicate payment webhooks?**
   - **A**: Three layers: (1) constant-time `timingSafeEqual` over `HMAC-SHA256(PAYMENT_WEBHOOK_SECRET, "<t>.<rawBody>")` rejects any forged or modified payload (`401`); (2) rejecting timestamps outside `±300s` (`WEBHOOK_TIMESTAMP_EXPIRED`) blocks old captured signatures from being replayed; (3) `payment_events.event_id` primary key + `ON CONFLICT DO NOTHING` ensures duplicate deliveries within the window are acknowledged idempotently without double-processing or regressing order status.
+
+### Commit 5: High-Frequency Rider Location Store & 60s Offline Detection (`M3`)
+- **What was built**:
+  - `src/modules/riders/riders.location.ts`: `recordRiderLocation` (single-roundtrip Redis pipeline), `getRiderLocation`, `pruneOfflineRiders`, and `findNearbyOnlineRiders` (`GEOSEARCH` + batch `ZMSCORE` 60s cutoff + lazy stale pruning).
+  - `src/modules/riders/riders.routes.ts`: `POST /api/riders/:id/location` and `GET /api/riders/:id/location` with JWT RBAC (`rider` self-only or `admin`), plus `onRiderLocationUpdated` hook for Day 4 live tracking.
+- **Why**: Redis `GEO` + `ZSET` gives sub-millisecond writes for 5s GPS pings and fast radius queries, while batch `ZMSCORE` ensures riders silent `>= 60s` are excluded even before a background sweep removes them.
+- **Q: Why use a separate `riders:last_seen` sorted set alongside `riders:geo` instead of per-rider `TTL` keys?**
+  - **A**: Redis `GEO` stores all members in a single sorted set (`riders:geo`), so individual geo members cannot have native per-member Redis TTLs. Pairing `riders:geo` with `riders:last_seen` (scored by millisecond timestamp) allows checking 50 geo candidates in one `ZMSCORE` call and range-pruning all stale riders in `O(log N + M)`.
