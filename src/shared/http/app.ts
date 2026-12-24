@@ -1,4 +1,5 @@
 import Fastify, { type FastifyInstance } from 'fastify';
+import rateLimit from '@fastify/rate-limit';
 import swagger from '@fastify/swagger';
 import swaggerUi from '@fastify/swagger-ui';
 import {
@@ -11,6 +12,7 @@ import type { Pool } from 'pg';
 import type { Redis } from 'ioredis';
 import type { Env } from '../../config/env.js';
 import { AppError, formatErrorResponse } from '../errors/app-error.js';
+import { verifyActorToken } from '../auth/jwt.js';
 import { buildLoggerOptions } from '../logger/logger.js';
 import { evalRoutes } from '../../modules/eval/eval.routes.js';
 import { ordersRoutes } from '../../modules/orders/orders.routes.js';
@@ -65,6 +67,46 @@ export async function buildApp(deps: AppDependencies): Promise<FastifyInstance> 
     routePrefix: '/docs',
   });
 
+  if (deps.env.RATE_LIMIT_ENABLED) {
+    const redisStore =
+      typeof (deps.redis as { defineCommand?: unknown }).defineCommand === 'function'
+        ? deps.redis
+        : undefined;
+
+    await app.register(rateLimit, {
+      global: true,
+      max: deps.env.RATE_LIMIT_MAX,
+      timeWindow: deps.env.RATE_LIMIT_WINDOW_MS,
+      ...(redisStore ? { redis: redisStore, nameSpace: 'tomato:ratelimit:' } : {}),
+      skipOnError: true,
+      allowList: (request) =>
+        request.url === '/' ||
+        request.url === '/health' ||
+        request.url.startsWith('/docs') ||
+        request.url.startsWith('/api/eval') ||
+        request.url.startsWith('/api/payments/webhook'),
+      keyGenerator: (request) => {
+        const auth = request.headers.authorization;
+        if (auth && auth.startsWith('Bearer ')) {
+          try {
+            const actor = verifyActorToken(auth.slice('Bearer '.length).trim(), deps.env);
+            return `actor:${actor.id}`;
+          } catch {
+            return `ip:${request.ip}`;
+          }
+        }
+        return `ip:${request.ip}`;
+      },
+      errorResponseBuilder: (_request, context) =>
+        new AppError(
+          context.statusCode,
+          'RATE_LIMIT_EXCEEDED',
+          `Rate limit exceeded. Try again in ${context.after}`,
+          { max: context.max, retryAfter: context.after },
+        ),
+    });
+  }
+
   app.setErrorHandler((error, request, reply) => {
     if (error instanceof AppError) {
       return reply
@@ -108,6 +150,15 @@ export async function buildApp(deps: AppDependencies): Promise<FastifyInstance> 
           request.id,
         ),
       );
+  });
+
+  app.get('/', async () => {
+    return {
+      service: 'Tomato Live',
+      status: 'ok',
+      docs: '/docs',
+      health: '/health',
+    };
   });
 
   app.get('/health', async (_request, reply) => {

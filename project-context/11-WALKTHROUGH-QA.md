@@ -111,3 +111,11 @@
 - **Why**: LLMs must never guess or invent delivery statuses. Binding Gemini to live read-only PostgreSQL/Redis tool calls (plus returning `tool_calls` and structured `delay_reason`) ensures every answer is grounded in real system state, and live testing caught that `gemini-2.5-flash` returned 404 so default model was updated to `gemini-3.5-flash-lite`.
 - **Q: How do you guarantee AI support never invents an order status or ETA?**
   - **A**: The LLM has zero direct knowledge of any order until it invokes our read-only tools (`get_order_status`, `get_dispatch_history`, `get_rider_location_and_eta`, `classify_delay_reason`), which verify actor ownership and read live PostgreSQL/Redis state. The endpoint also returns authoritative `status`, `eta_seconds`, `delay_reason`, and `tool_calls` directly from tool outputs, and uses a deterministic grounded fallback if the external API fails.
+
+### Commit 9: Env-Toggleable Redis Rate Limiting (Bonus) & Root Info Route
+- **What was built**:
+  - `src/config/env.ts` & `.env.example`: Added `RATE_LIMIT_ENABLED` (toggleable boolean), `RATE_LIMIT_MAX` (`300`), and `RATE_LIMIT_WINDOW_MS` (`60000`).
+  - `src/shared/http/app.ts`: Registered `@fastify/rate-limit` backed by Redis (`tomato:ratelimit:` namespace) when enabled, keyed by authenticated JWT `actor.id` (falling back to IP), exempting `/`, `/health`, `/docs`, `/api/eval`, and `/api/payments/webhook`, and returning `429 RATE_LIMIT_EXCEEDED` via `AppError`. Also added `GET /` for clean live incognito checks.
+- **Why**: Keying by `actor.id` instead of IP prevents 100 simulated riders from sharing a single IP bucket during load benchmarks, while `RATE_LIMIT_ENABLED` provides an instant kill switch for raw stress testing without changing code. Returning `new AppError(...)` from `errorResponseBuilder` is required because `@fastify/rate-limit` throws the builder's return value into Fastify's global error handler.
+- **Q: Why won't rate limiting break the 100-rider / 300-order evaluation simulator?**
+  - **A**: Every authenticated rider, customer, and restaurant gets its own `actor:{id}` bucket (`300 req/min`, whereas 5s rider GPS pings are only `12 req/min`), `/api/eval` and `/api/payments/webhook` are allow-listed, and `RATE_LIMIT_ENABLED` can also be toggled via `.env`.

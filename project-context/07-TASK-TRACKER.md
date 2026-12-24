@@ -18,7 +18,7 @@
 ## Day 4 — Live Tracking, AI Support & Rate Limiting
 - [x] **Commit 7**: Live tracking (`GET /api/orders/:id/track` SSE + Redis Pub/Sub + Haversine dynamic ETA `M5`)
 - [x] **Commit 8**: AI Support (`POST /api/support/ask` grounded tool-calling + ops delay-reason classification `M7`)
-- [ ] **Commit 9**: Toggleable Redis-backed API rate limiting (`RATE_LIMIT_ENABLED`, Bonus) + Day 4 build freeze verification
+- [x] **Commit 9**: Toggleable Redis-backed API rate limiting (`RATE_LIMIT_ENABLED`, Bonus) + Day 4 build freeze verification
 
 ## Day 5 — Testing, Simulator & Deployment
 - [ ] **Commit 10**: Integration & parallel dispatch race tests (`G1`)

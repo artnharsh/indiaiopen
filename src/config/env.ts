@@ -19,11 +19,16 @@ const envSchema = z.object({
   DISPATCH_RADIUS_KM: z.coerce.number().positive().default(5),
   OFFER_TIMEOUT_SECONDS: z.coerce.number().int().positive().default(30),
   RIDER_OFFLINE_SECONDS: z.coerce.number().int().positive().default(60),
+  RATE_LIMIT_ENABLED: z.string().optional(),
+  RATE_LIMIT_MAX: z.coerce.number().int().positive().default(300),
+  RATE_LIMIT_WINDOW_MS: z.coerce.number().int().positive().default(60000),
   GEMINI_API_KEY: z.string().optional().default(''),
   GEMINI_MODEL: z.string().optional().default('gemini-3.5-flash-lite'),
 });
 
-export type Env = z.infer<typeof envSchema>;
+export type Env = Omit<z.infer<typeof envSchema>, 'RATE_LIMIT_ENABLED'> & {
+  RATE_LIMIT_ENABLED: boolean;
+};
 
 export function loadEnv(source: NodeJS.ProcessEnv = process.env): Env {
   const parsed = envSchema.safeParse(source);
@@ -31,5 +36,13 @@ export function loadEnv(source: NodeJS.ProcessEnv = process.env): Env {
     const formatted = parsed.error.flatten().fieldErrors;
     throw new Error(`Invalid environment configuration: ${JSON.stringify(formatted)}`);
   }
-  return parsed.data;
+  const rateLimitEnabled =
+    parsed.data.RATE_LIMIT_ENABLED !== undefined
+      ? parsed.data.RATE_LIMIT_ENABLED === 'true' || parsed.data.RATE_LIMIT_ENABLED === '1'
+      : parsed.data.NODE_ENV !== 'test';
+
+  return {
+    ...parsed.data,
+    RATE_LIMIT_ENABLED: rateLimitEnabled,
+  };
 }
