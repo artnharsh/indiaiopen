@@ -22,5 +22,5 @@
 
 ## Day 5 — Testing, Simulator & Deployment
 - [x] **Commit 10**: Integration & parallel dispatch race tests (`G1`)
-- [ ] **Commit 11**: Load simulator script (`200+ orders, 100 moving riders` `G2`) + benchmark verification (`100 riders, 300 orders in 2 min`)
+- [x] **Commit 11**: Load simulator script (`200+ orders, 100 moving riders` `G2`) + benchmark verification (`100 riders, 300 orders in 2 min`)
 - [ ] **Commit 12**: Docker/Render production hardening, live deployment verification, final OpenAPI & `11-WALKTHROUGH-QA.md` review

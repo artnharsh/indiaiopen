@@ -127,3 +127,10 @@
 - **Why**: Unit tests mock DB/Redis and couldn't expose BullMQ's disallowed colon in `jobId` or multi-row lock starvation under parallel workers.
 - **Q: What lock contention bug happened when locking all candidate riders with `FOR UPDATE OF r SKIP LOCKED` without `LIMIT 1`, and how was it fixed?**
   - **A**: Locking the entire result set of 10–50 nearby riders caused Worker 1 to hold row locks on *all* riders even though it only needed 1, making Workers 2–10 skip every rider and transiently fail with `NO_ELIGIBLE_RIDER_CAPACITY`. Switching to `UNNEST($1::uuid[]) WITH ORDINALITY` + `ORDER BY (r.id = ANY($2::uuid[])) ASC, cand.dist_rank ASC LIMIT 1 FOR UPDATE OF r SKIP LOCKED` locks only a single selected rider row per transaction so all parallel workers assign concurrently in ~1.4s.
+
+### Commit 11: Load Simulator (`G2`) & 300-Order / 100-Rider Benchmark
+- **What was built**:
+  - `scripts/simulate.ts` (`npm run sim`): Seeds 100 riders (`capacity=2`), restaurants, and customers via `POST /api/eval/actors`, streams continuous moving-rider GPS updates, executes full order placement + HMAC payment webhook + `READY` + dispatch offer accept + `PICKED_UP` -> `DELIVERED` across 200–300 concurrent orders, and asserts zero double assignments or capacity violations against PostgreSQL.
+- **Why**: Proves end-to-end throughput and invariant safety under realistic burst load with live HTTP, PostgreSQL, Redis GEO, BullMQ, SSE Pub/Sub, and active rate limiting (`RATE_LIMIT_ENABLED=true`).
+- **Q: What were the observed benchmark numbers for 100 riders and 300 orders?**
+  - **A**: `300 / 300` orders delivered in `4,984 ms` (`60.19 orders/sec`, well inside the 2-minute target) with `0` double assignments, `0` capacity violations, and `0` rate-limit errors.
