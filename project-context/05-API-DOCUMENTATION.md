@@ -1,6 +1,6 @@
 # 05 - API Documentation
 
-> **Status**: `/health`, `/docs`, `POST /api/eval/actors`, `/api/orders*`, `POST /api/payments/webhook`, `/api/riders/*`, and `GET /api/orders/:id/track` (SSE) are implemented. Remaining route: `POST /api/support/ask` (`Commit 8`).
+> **Status**: All mandatory routes (`/health`, `/docs`, `POST /api/eval/actors`, `/api/orders*`, `POST /api/payments/webhook`, `/api/riders/*`, `GET /api/orders/:id/track`, `POST /api/support/ask`, `GET /api/support/ops/delays`) are implemented. Bonus rate limiting is planned for Commit 9.
 
 ## Global Conventions
 - **Authentication**: `Authorization: Bearer <jwt>` (`customer`, `restaurant`, `rider`, `admin`).

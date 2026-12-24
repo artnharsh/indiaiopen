@@ -20,7 +20,7 @@ const envSchema = z.object({
   OFFER_TIMEOUT_SECONDS: z.coerce.number().int().positive().default(30),
   RIDER_OFFLINE_SECONDS: z.coerce.number().int().positive().default(60),
   GEMINI_API_KEY: z.string().optional().default(''),
-  GEMINI_MODEL: z.string().optional().default('gemini-2.5-flash'),
+  GEMINI_MODEL: z.string().optional().default('gemini-3.5-flash-lite'),
 });
 
 export type Env = z.infer<typeof envSchema>;

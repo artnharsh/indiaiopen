@@ -102,3 +102,12 @@
 - **Why**: Using `redis.duplicate()` per SSE subscriber prevents blocking the shared command connection, `X-Accel-Buffering: no` stops reverse proxies (Render/Nginx) from buffering SSE frames, and standard `data:` framing guarantees compatibility with any `EventSource` or streaming client.
 - **Q: How does live rider movement avoid hammering PostgreSQL while still updating customer ETAs?**
   - **A**: Every 5s ping updates Redis first (`GEOADD`/`ZADD`/`HSET`). `publishTrackingForRiderMovement` then runs a single indexed lookup on `orders (rider_id, status)` (`idx_orders_rider_status`); if the rider has no active `READY`/`PICKED_UP` orders, zero tracking events are published, and if they do, updated Haversine ETAs are pipelined straight to `order:track:{orderId}` via Redis Pub/Sub.
+
+### Commit 8: Grounded Gemini AI Support & Ops Delay Classifier (`M7`)
+- **What was built**:
+  - `src/modules/support/support.classifier.ts`: Deterministic `classifyOrderDelay` inspecting order status, payment status, rider online heartbeat, expired/pending offer counts, and elapsed timestamps.
+  - `src/modules/support/support.tools.ts`: Read-only tools (`get_order_status`, `get_dispatch_history`, `get_rider_location_and_eta`, `classify_delay_reason`, `get_latest_customer_order`) enforcing JWT ownership.
+  - `src/modules/support/support.service.ts` & `support.routes.ts`: `@google/genai` function-calling loop (`gemini-3.5-flash-lite`) with strict anti-hallucination system prompt, deterministic `grounded-fallback` if external LLM errors, `POST /api/support/ask`, and admin `GET /api/support/ops/delays`.
+- **Why**: LLMs must never guess or invent delivery statuses. Binding Gemini to live read-only PostgreSQL/Redis tool calls (plus returning `tool_calls` and structured `delay_reason`) ensures every answer is grounded in real system state, and live testing caught that `gemini-2.5-flash` returned 404 so default model was updated to `gemini-3.5-flash-lite`.
+- **Q: How do you guarantee AI support never invents an order status or ETA?**
+  - **A**: The LLM has zero direct knowledge of any order until it invokes our read-only tools (`get_order_status`, `get_dispatch_history`, `get_rider_location_and_eta`, `classify_delay_reason`), which verify actor ownership and read live PostgreSQL/Redis state. The endpoint also returns authoritative `status`, `eta_seconds`, `delay_reason`, and `tool_calls` directly from tool outputs, and uses a deterministic grounded fallback if the external API fails.
