@@ -93,42 +93,37 @@ export async function dispatchOrderToNearestRider(
       return { status: 'SKIPPED' as const };
     }
 
-    const priorOffersRes = await client.query<{ rider_id: string; attempt_number: number }>(
-      `SELECT rider_id, attempt_number FROM dispatch_offers WHERE order_id = $1`,
+    const priorOffersRes = await client.query<{ rider_id: string }>(
+      `SELECT rider_id FROM dispatch_offers WHERE order_id = $1`,
       [orderId],
     );
-    const triedRiderIds = new Set(priorOffersRes.rows.map((r) => r.rider_id));
+    const triedRiderIds = priorOffersRes.rows.map((r) => r.rider_id);
     const nextAttemptNumber = priorOffersRes.rows.length + 1;
 
-    const eligibleRows = await client.query<{
-      id: string;
-      capacity: number;
-      active_orders: number;
-      pending_offers: string;
-    }>(
-      `SELECT r.id, r.capacity, r.active_orders,
-              COALESCE(p.cnt, 0) AS pending_offers
-       FROM riders r
+    const selectedRes = await client.query<{ id: string }>(
+      `SELECT r.id
+       FROM UNNEST($1::uuid[]) WITH ORDINALITY AS cand(id, dist_rank)
+       JOIN riders r ON r.id = cand.id
        LEFT JOIN (
-         SELECT rider_id, COUNT(*) AS cnt
+         SELECT rider_id, COUNT(*)::int AS cnt
          FROM dispatch_offers
          WHERE status = 'PENDING' AND expires_at > NOW()
          GROUP BY rider_id
        ) p ON p.rider_id = r.id
-       WHERE r.id = ANY($1::uuid[])
-         AND r.active_orders < r.capacity
+       WHERE r.active_orders < r.capacity
          AND (r.active_orders + COALESCE(p.cnt, 0)) < r.capacity
+       ORDER BY
+         (r.id = ANY($2::uuid[])) ASC,
+         cand.dist_rank ASC
+       LIMIT 1
        FOR UPDATE OF r SKIP LOCKED`,
-      [candidateIds],
+      [candidateIds, triedRiderIds],
     );
 
-    const eligibleSet = new Set(eligibleRows.rows.map((r) => r.id));
-    let selected = nearbyRiders.find(
-      (r) => eligibleSet.has(r.riderId) && !triedRiderIds.has(r.riderId),
-    );
-    if (!selected) {
-      selected = nearbyRiders.find((r) => eligibleSet.has(r.riderId));
-    }
+    const selectedRiderId = selectedRes.rows[0]?.id;
+    const selected = selectedRiderId
+      ? nearbyRiders.find((r) => r.riderId === selectedRiderId)
+      : undefined;
 
     if (!selected) {
       return { status: 'NO_RIDER_AVAILABLE' as const };
@@ -199,8 +194,8 @@ async function recordNoRiderAndRetry(
     );
   }
 
-  if (retryCount < 30) {
-    await producer.enqueueDispatchOrder(orderId, 2000, retryCount + 1);
+  if (retryCount < 60) {
+    await producer.enqueueDispatchOrder(orderId, 500, retryCount + 1);
   }
 }
 

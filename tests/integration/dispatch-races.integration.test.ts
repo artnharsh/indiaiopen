@@ -1,0 +1,424 @@
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import type { FastifyInstance } from 'fastify';
+import type { Pool } from 'pg';
+import type { Redis } from 'ioredis';
+import { loadEnv, type Env } from '../../src/config/env.js';
+import { createDbPool } from '../../src/shared/db/pool.js';
+import { createRedisClient } from '../../src/shared/redis/client.js';
+import { buildApp } from '../../src/shared/http/app.js';
+import { computeWebhookSignature } from '../../src/modules/payments/payments.signature.js';
+import {
+  createDispatchQueue,
+  type DispatchProducer,
+} from '../../src/modules/dispatch/dispatch.queue.js';
+import {
+  startDispatchWorker,
+  type DispatchWorkerRuntime,
+} from '../../src/modules/dispatch/dispatch.worker.js';
+import {
+  RIDERS_GEO_KEY,
+  RIDERS_LAST_SEEN_KEY,
+} from '../../src/modules/riders/riders.location.js';
+
+describe('G1 Integration Tests: Dispatch Races, Timeouts, Webhooks & Idempotency', () => {
+  let env: Env;
+  let pool: Pool;
+  let redis: Redis;
+  let producer: DispatchProducer;
+  let workerRuntime: DispatchWorkerRuntime;
+  let app: FastifyInstance;
+
+  beforeAll(async () => {
+    env = loadEnv({
+      ...process.env,
+      NODE_ENV: 'test',
+      ENABLE_EVAL_HOOKS: 'true',
+      RATE_LIMIT_ENABLED: 'false',
+      OFFER_TIMEOUT_SECONDS: '1',
+      RIDER_OFFLINE_SECONDS: '60',
+    });
+
+    pool = createDbPool(env.DATABASE_URL);
+    redis = createRedisClient(env.REDIS_URL);
+    producer = createDispatchQueue(env.REDIS_URL);
+    workerRuntime = startDispatchWorker({ env, pool, redis, producer });
+    app = await buildApp({
+      env,
+      pool,
+      redis,
+      orderHooks: {
+        onOrderReady: async (orderId) => {
+          await producer.enqueueDispatchOrder(orderId);
+        },
+      },
+    });
+  });
+
+  beforeEach(async () => {
+    await pool.query('TRUNCATE users CASCADE');
+    const posKeys = await redis.keys('rider:pos:*');
+    const keysToDelete = [RIDERS_GEO_KEY, RIDERS_LAST_SEEN_KEY, ...posKeys];
+    if (keysToDelete.length > 0) {
+      await redis.del(...keysToDelete);
+    }
+  });
+
+  afterAll(async () => {
+    await app.close();
+    await workerRuntime.close();
+    await producer.close();
+    await redis.quit();
+    await pool.end();
+  });
+
+  async function seedActors(riders: number, restaurants: number, customers: number, capacity = 2) {
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/eval/actors',
+      payload: {
+        riders,
+        restaurants,
+        customers,
+        near: { lat: 12.9716, lng: 77.5946 },
+        rider_capacity: capacity,
+      },
+    });
+    expect(res.statusCode).toBe(201);
+    return res.json() as {
+      riders: Array<{ id: string; token: string; capacity: number }>;
+      restaurants: Array<{ id: string; token: string }>;
+      customers: Array<{ id: string; token: string }>;
+    };
+  }
+
+  async function payOrder(orderId: string, amount: number, eventId: string) {
+    const rawBody = JSON.stringify({
+      id: eventId,
+      type: 'payment.succeeded',
+      data: { order_id: orderId, amount },
+    });
+    const ts = Math.floor(Date.now() / 1000);
+    const sig = computeWebhookSignature(env.PAYMENT_WEBHOOK_SECRET, ts, rawBody);
+    return app.inject({
+      method: 'POST',
+      url: '/api/payments/webhook',
+      headers: {
+        'content-type': 'application/json',
+        'x-signature': `t=${ts},v1=${sig}`,
+      },
+      payload: rawBody,
+    });
+  }
+
+  async function waitForOffers(riderId: string, token: string, minCount = 1) {
+    for (let i = 0; i < 60; i++) {
+      const res = await app.inject({
+        method: 'GET',
+        url: `/api/riders/${riderId}/offers`,
+        headers: { authorization: `Bearer ${token}` },
+      });
+      const offers = res.json().offers as Array<{ offer_id: string; order_id: string }>;
+      if (offers.length >= minCount) return offers;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    return [];
+  }
+
+  it('handles 10 concurrent identical POST /api/orders with same Idempotency-Key without duplicates', async () => {
+    const { restaurants, customers } = await seedActors(0, 1, 1);
+    const rest = restaurants[0]!;
+    const cust = customers[0]!;
+
+    const responses = await Promise.all(
+      Array.from({ length: 10 }, () =>
+        app.inject({
+          method: 'POST',
+          url: '/api/orders',
+          headers: {
+            authorization: `Bearer ${cust.token}`,
+            'idempotency-key': 'race-order-key-1',
+          },
+          payload: { restaurant_id: rest.id, total: 299 },
+        }),
+      ),
+    );
+
+    const ids = new Set(responses.map((r) => r.json().id as string));
+    expect(ids.size).toBe(1);
+    for (const r of responses) {
+      expect(r.statusCode).toBe(201);
+    }
+
+    const dbCount = await pool.query<{ cnt: string }>('SELECT COUNT(*) AS cnt FROM orders');
+    expect(Number(dbCount.rows[0]?.cnt)).toBe(1);
+  });
+
+  it('prevents double assignment when 10 concurrent accept requests race on the same offer', async () => {
+    const { riders, restaurants, customers } = await seedActors(1, 1, 1, 2);
+    const rider = riders[0]!;
+    const rest = restaurants[0]!;
+    const cust = customers[0]!;
+
+    await app.inject({
+      method: 'POST',
+      url: `/api/riders/${rider.id}/location`,
+      headers: { authorization: `Bearer ${rider.token}` },
+      payload: { lat: 12.9716, lng: 77.5946 },
+    });
+
+    const order = (
+      await app.inject({
+        method: 'POST',
+        url: '/api/orders',
+        headers: {
+          authorization: `Bearer ${cust.token}`,
+          'idempotency-key': 'race-accept-1',
+        },
+        payload: { restaurant_id: rest.id, total: 400 },
+      })
+    ).json();
+
+    expect((await payOrder(order.id, 400, 'evt_race_1')).statusCode).toBe(200);
+    await app.inject({
+      method: 'POST',
+      url: `/api/orders/${order.id}/status`,
+      headers: { authorization: `Bearer ${rest.token}` },
+      payload: { status: 'READY' },
+    });
+
+    const offers = await waitForOffers(rider.id, rider.token);
+    expect(offers.length).toBe(1);
+    const offer = offers[0]!;
+
+    const acceptResponses = await Promise.all(
+      Array.from({ length: 10 }, () =>
+        app.inject({
+          method: 'POST',
+          url: `/api/riders/${rider.id}/offers/${offer.offer_id}/accept`,
+          headers: { authorization: `Bearer ${rider.token}` },
+        }),
+      ),
+    );
+
+    const successes = acceptResponses.filter((r) => r.statusCode === 200);
+    const conflicts = acceptResponses.filter((r) => r.statusCode === 409);
+
+    expect(successes).toHaveLength(1);
+    expect(conflicts).toHaveLength(9);
+
+    const riderRow = await pool.query<{ active_orders: number }>(
+      'SELECT active_orders FROM riders WHERE id = $1',
+      [rider.id],
+    );
+    expect(riderRow.rows[0]?.active_orders).toBe(1);
+  });
+
+  it('automatically cascades timed-out offer to next rider via BullMQ and rejects late accept', async () => {
+    const { riders, restaurants, customers } = await seedActors(2, 1, 1, 1);
+    const [r1, r2] = riders;
+    const rest = restaurants[0]!;
+    const cust = customers[0]!;
+
+    // R1 closer than R2
+    await app.inject({
+      method: 'POST',
+      url: `/api/riders/${r1!.id}/location`,
+      headers: { authorization: `Bearer ${r1!.token}` },
+      payload: { lat: 12.9716, lng: 77.5946 },
+    });
+    await app.inject({
+      method: 'POST',
+      url: `/api/riders/${r2!.id}/location`,
+      headers: { authorization: `Bearer ${r2!.token}` },
+      payload: { lat: 12.976, lng: 77.599 },
+    });
+
+    const order = (
+      await app.inject({
+        method: 'POST',
+        url: '/api/orders',
+        headers: {
+          authorization: `Bearer ${cust.token}`,
+          'idempotency-key': 'cascade-order-1',
+        },
+        payload: { restaurant_id: rest.id, total: 350 },
+      })
+    ).json();
+
+    await payOrder(order.id, 350, 'evt_cascade_1');
+    await app.inject({
+      method: 'POST',
+      url: `/api/orders/${order.id}/status`,
+      headers: { authorization: `Bearer ${rest.token}` },
+      payload: { status: 'READY' },
+    });
+
+    const offers1 = await waitForOffers(r1!.id, r1!.token);
+    expect(offers1.length).toBe(1);
+
+    // Wait for real 1s BullMQ offer-timeout job to expire R1's offer and cascade to R2
+    const offers2 = await waitForOffers(r2!.id, r2!.token);
+    expect(offers2.length).toBe(1);
+
+    const lateAccept = await app.inject({
+      method: 'POST',
+      url: `/api/riders/${r1!.id}/offers/${offers1[0]!.offer_id}/accept`,
+      headers: { authorization: `Bearer ${r1!.token}` },
+    });
+    expect(lateAccept.statusCode).toBe(409);
+    expect(lateAccept.json().error.code).toBe('OFFER_EXPIRED');
+
+    const r2Accept = await app.inject({
+      method: 'POST',
+      url: `/api/riders/${r2!.id}/offers/${offers2[0]!.offer_id}/accept`,
+      headers: { authorization: `Bearer ${r2!.token}` },
+    });
+    expect(r2Accept.statusCode).toBe(200);
+    expect(r2Accept.json().order.rider_id).toBe(r2!.id);
+  });
+
+  it('excludes riders silent >= 60s from dispatch', async () => {
+    const { riders, restaurants, customers } = await seedActors(2, 1, 1, 1);
+    const [staleRider, activeRider] = riders;
+    const rest = restaurants[0]!;
+    const cust = customers[0]!;
+
+    // Stale rider is right next to restaurant, but last ping was 65s ago
+    await app.inject({
+      method: 'POST',
+      url: `/api/riders/${staleRider!.id}/location`,
+      headers: { authorization: `Bearer ${staleRider!.token}` },
+      payload: { lat: 12.9716, lng: 77.5946 },
+    });
+    await redis.zadd(RIDERS_LAST_SEEN_KEY, Date.now() - 65_000, staleRider!.id);
+
+    await app.inject({
+      method: 'POST',
+      url: `/api/riders/${activeRider!.id}/location`,
+      headers: { authorization: `Bearer ${activeRider!.token}` },
+      payload: { lat: 12.975, lng: 77.598 },
+    });
+
+    const order = (
+      await app.inject({
+        method: 'POST',
+        url: '/api/orders',
+        headers: {
+          authorization: `Bearer ${cust.token}`,
+          'idempotency-key': 'offline-order-1',
+        },
+        payload: { restaurant_id: rest.id, total: 220 },
+      })
+    ).json();
+
+    await payOrder(order.id, 220, 'evt_offline_1');
+    await app.inject({
+      method: 'POST',
+      url: `/api/orders/${order.id}/status`,
+      headers: { authorization: `Bearer ${rest.token}` },
+      payload: { status: 'READY' },
+    });
+
+    const activeOffers = await waitForOffers(activeRider!.id, activeRider!.token);
+    expect(activeOffers).toHaveLength(1);
+    expect(activeOffers[0]!.order_id).toBe(order.id);
+
+    const staleOffers = await app.inject({
+      method: 'GET',
+      url: `/api/riders/${staleRider!.id}/offers`,
+      headers: { authorization: `Bearer ${staleRider!.token}` },
+    });
+    expect(staleOffers.json().offers).toHaveLength(0);
+  });
+
+  it('handles 15 parallel READY orders across 10 riders (cap=2) with zero double assignment or over-capacity', async () => {
+    const { riders, restaurants, customers } = await seedActors(10, 2, 15, 2);
+
+    await Promise.all(
+      riders.map((r, i) =>
+        app.inject({
+          method: 'POST',
+          url: `/api/riders/${r.id}/location`,
+          headers: { authorization: `Bearer ${r.token}` },
+          payload: {
+            lat: 12.9716 + (i % 5) * 0.0005,
+            lng: 77.5946 + Math.floor(i / 5) * 0.0005,
+          },
+        }),
+      ),
+    );
+
+    const orderIds: string[] = [];
+    for (let i = 0; i < 15; i++) {
+      const rest = restaurants[i % restaurants.length]!;
+      const cust = customers[i]!;
+      const ord = (
+        await app.inject({
+          method: 'POST',
+          url: '/api/orders',
+          headers: {
+            authorization: `Bearer ${cust.token}`,
+            'idempotency-key': `burst-ord-${i}`,
+          },
+          payload: { restaurant_id: rest.id, total: 150 + i },
+        })
+      ).json();
+      await payOrder(ord.id, 150 + i, `evt_burst_${i}`);
+      orderIds.push(ord.id);
+    }
+
+    // Trigger all 15 READY transitions concurrently
+    await Promise.all(
+      orderIds.map((id, i) =>
+        app.inject({
+          method: 'POST',
+          url: `/api/orders/${id}/status`,
+          headers: { authorization: `Bearer ${restaurants[i % restaurants.length]!.token}` },
+          payload: { status: 'READY' },
+        }),
+      ),
+    );
+
+    // Poll riders and accept offers until all 15 orders are assigned
+    const deadline = Date.now() + 12_000;
+    while (Date.now() < deadline) {
+      const assignedRes = await pool.query<{ cnt: string }>(
+        'SELECT COUNT(*) AS cnt FROM orders WHERE rider_id IS NOT NULL',
+      );
+      if (Number(assignedRes.rows[0]?.cnt) === 15) break;
+
+      await Promise.all(
+        riders.map(async (r) => {
+          const offersRes = await app.inject({
+            method: 'GET',
+            url: `/api/riders/${r.id}/offers`,
+            headers: { authorization: `Bearer ${r.token}` },
+          });
+          const offers = offersRes.json().offers as Array<{ offer_id: string }>;
+          for (const o of offers) {
+            await app.inject({
+              method: 'POST',
+              url: `/api/riders/${r.id}/offers/${o.offer_id}/accept`,
+              headers: { authorization: `Bearer ${r.token}` },
+            });
+          }
+        }),
+      );
+      await new Promise((r) => setTimeout(r, 100));
+    }
+
+    const [ordersCheck, offersDupCheck, capCheck] = await Promise.all([
+      pool.query<{ assigned: string }>('SELECT COUNT(*) AS assigned FROM orders WHERE rider_id IS NOT NULL'),
+      pool.query<{ order_id: string }>(
+        `SELECT order_id FROM dispatch_offers WHERE status = 'ACCEPTED' GROUP BY order_id HAVING COUNT(*) > 1`,
+      ),
+      pool.query<{ id: string }>(
+        `SELECT id FROM riders WHERE active_orders > capacity OR active_orders < 0`,
+      ),
+    ]);
+
+    expect(Number(ordersCheck.rows[0]?.assigned)).toBe(15);
+    expect(offersDupCheck.rows).toHaveLength(0);
+    expect(capCheck.rows).toHaveLength(0);
+  }, 25000);
+});

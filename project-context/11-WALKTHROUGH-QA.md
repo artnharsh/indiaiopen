@@ -119,3 +119,11 @@
 - **Why**: Keying by `actor.id` instead of IP prevents 100 simulated riders from sharing a single IP bucket during load benchmarks, while `RATE_LIMIT_ENABLED` provides an instant kill switch for raw stress testing without changing code. Returning `new AppError(...)` from `errorResponseBuilder` is required because `@fastify/rate-limit` throws the builder's return value into Fastify's global error handler.
 - **Q: Why won't rate limiting break the 100-rider / 300-order evaluation simulator?**
   - **A**: Every authenticated rider, customer, and restaurant gets its own `actor:{id}` bucket (`300 req/min`, whereas 5s rider GPS pings are only `12 req/min`), `/api/eval` and `/api/payments/webhook` are allow-listed, and `RATE_LIMIT_ENABLED` can also be toggled via `.env`.
+
+### Commit 10: Integration & Dispatch Race Tests (`G1`) + Concurrency Fixes
+- **What was built**:
+  - `tests/integration/dispatch-races.integration.test.ts`: Real PostgreSQL + Redis + BullMQ integration suite verifying 10-way idempotency races, 10-way same-offer accept races, real BullMQ timeout cascade + `409 OFFER_EXPIRED` late accept, 60s offline exclusion, and 15 parallel `READY` orders across 10 riders.
+  - `src/modules/dispatch/dispatch.queue.ts` & `dispatch.service.ts`: Fixed BullMQ `jobId` format (`offer-timeout_${offerId}`) and changed candidate locking to `LIMIT 1 FOR UPDATE OF r SKIP LOCKED` over `UNNEST($1::uuid[]) WITH ORDINALITY`.
+- **Why**: Unit tests mock DB/Redis and couldn't expose BullMQ's disallowed colon in `jobId` or multi-row lock starvation under parallel workers.
+- **Q: What lock contention bug happened when locking all candidate riders with `FOR UPDATE OF r SKIP LOCKED` without `LIMIT 1`, and how was it fixed?**
+  - **A**: Locking the entire result set of 10–50 nearby riders caused Worker 1 to hold row locks on *all* riders even though it only needed 1, making Workers 2–10 skip every rider and transiently fail with `NO_ELIGIBLE_RIDER_CAPACITY`. Switching to `UNNEST($1::uuid[]) WITH ORDINALITY` + `ORDER BY (r.id = ANY($2::uuid[])) ASC, cand.dist_rank ASC LIMIT 1 FOR UPDATE OF r SKIP LOCKED` locks only a single selected rider row per transaction so all parallel workers assign concurrently in ~1.4s.

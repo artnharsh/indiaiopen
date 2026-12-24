@@ -72,7 +72,7 @@ export function createDispatchQueue(redisUrl: string): DispatchProducer {
       await queue.add(
         'offer-timeout',
         { type: 'offer-timeout', offerId, orderId, riderId },
-        { delay: delayMs, jobId: `offer-timeout:${offerId}` },
+        { delay: delayMs, jobId: `offer-timeout_${offerId}` },
       );
     },
 
