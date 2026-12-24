@@ -14,6 +14,14 @@ const envSchema = z.object({
     .string()
     .optional()
     .transform((val) => val === 'true' || val === '1'),
+  ENABLE_EMBEDDED_WORKER: z
+    .string()
+    .optional()
+    .transform((val) => val === 'true' || val === '1'),
+  AUTO_MIGRATE: z
+    .string()
+    .optional()
+    .transform((val) => val === 'true' || val === '1'),
   PAYMENT_WEBHOOK_SECRET: z.string().min(1).default('whsec_aiopen_r2_test'),
   PAYMENT_WEBHOOK_TOLERANCE_SECONDS: z.coerce.number().int().positive().default(300),
   DISPATCH_RADIUS_KM: z.coerce.number().positive().default(5),

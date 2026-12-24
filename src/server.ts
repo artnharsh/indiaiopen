@@ -1,8 +1,13 @@
 import { loadEnv } from './config/env.js';
 import { createDbPool } from './shared/db/pool.js';
+import { runDatabaseMigrations } from './shared/db/migrate.js';
 import { createRedisClient } from './shared/redis/client.js';
 import { buildApp } from './shared/http/app.js';
 import { createDispatchQueue } from './modules/dispatch/dispatch.queue.js';
+import {
+  startDispatchWorker,
+  type DispatchWorkerRuntime,
+} from './modules/dispatch/dispatch.worker.js';
 import {
   publishOrderTrackingUpdate,
   publishTrackingForRiderMovement,
@@ -10,9 +15,18 @@ import {
 
 async function main(): Promise<void> {
   const env = loadEnv();
+  if (env.AUTO_MIGRATE) {
+    await runDatabaseMigrations(env.DATABASE_URL);
+  }
+
   const pool = createDbPool(env.DATABASE_URL);
   const redis = createRedisClient(env.REDIS_URL);
   const dispatchQueue = createDispatchQueue(env.REDIS_URL);
+
+  let embeddedWorker: DispatchWorkerRuntime | null = null;
+  if (env.ENABLE_EMBEDDED_WORKER) {
+    embeddedWorker = startDispatchWorker({ env, pool, redis, producer: dispatchQueue });
+  }
 
   const app = await buildApp({
     env,
@@ -42,6 +56,9 @@ async function main(): Promise<void> {
   const shutdown = async (signal: string) => {
     app.log.info({ signal }, 'Shutting down HTTP server');
     await app.close();
+    if (embeddedWorker) {
+      await embeddedWorker.close();
+    }
     await dispatchQueue.close();
     await redis.quit();
     await pool.end();

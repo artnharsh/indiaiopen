@@ -134,3 +134,11 @@
 - **Why**: Proves end-to-end throughput and invariant safety under realistic burst load with live HTTP, PostgreSQL, Redis GEO, BullMQ, SSE Pub/Sub, and active rate limiting (`RATE_LIMIT_ENABLED=true`).
 - **Q: What were the observed benchmark numbers for 100 riders and 300 orders?**
   - **A**: `300 / 300` orders delivered in `4,984 ms` (`60.19 orders/sec`, well inside the 2-minute target) with `0` double assignments, `0` capacity violations, and `0` rate-limit errors.
+
+### Commit 12: Production Deployment Hardening & Submission Documentation
+- **What was built**:
+  - `src/shared/db/migrate.ts` & `src/server.ts`: Extracted production-safe migration runner (`AUTO_MIGRATE=true`) and optional embedded BullMQ worker (`ENABLE_EMBEDDED_WORKER=true`) so the exact same Docker image runs either as separate API + Worker containers (`docker-compose.yml`) or a single Render Web Service.
+  - `ARCHITECTURE.md` & `README.md`: Added Mermaid system diagram, data model, trade-offs, test actor curl instructions, feature status table, exact tool/SSE documentation, and AI usage log.
+- **Why**: Avoids requiring `tsx` devDependencies in production containers when migrating and ensures evaluators can inspect architecture, test credentials, and `/docs` immediately in an incognito window.
+- **Q: How does the system run cleanly on both multi-container Docker Compose and single-service PaaS hosts like Render?**
+  - **A**: By default (`ENABLE_EMBEDDED_WORKER=false`), `dist/server.js` only enqueues BullMQ jobs while `dist/worker.js` consumes them separately. Setting `ENABLE_EMBEDDED_WORKER=true` and `AUTO_MIGRATE=true` lets one container apply SQL migrations on boot and run both HTTP/SSE and the BullMQ dispatch worker while still communicating strictly through the Redis queue (never inside HTTP handlers).
