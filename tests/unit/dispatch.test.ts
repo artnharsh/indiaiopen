@@ -6,6 +6,7 @@ import { signActorToken } from '../../src/shared/auth/jwt.js';
 import { buildApp } from '../../src/shared/http/app.js';
 import {
   acceptDispatchOffer,
+  getActiveRiderOffers,
   handleOfferTimeout,
 } from '../../src/modules/dispatch/dispatch.service.js';
 import type { DispatchProducer } from '../../src/modules/dispatch/dispatch.queue.js';
@@ -60,33 +61,25 @@ describe('Dispatch Offers & Concurrency Guards (M4)', () => {
   it('rejects late offer acceptance after 30s timeout even before worker sweeps', async () => {
     const riderId = '11111111-1111-4111-8111-111111111111';
     const offerId = '33333333-3333-4333-8333-333333333333';
-    const orderId = '44444444-4444-4444-8444-444444444444';
 
-    const client = {
-      query: vi.fn(async (sql: string) => {
-        if (sql.includes('FROM dispatch_offers')) {
-          return {
-            rows: [
-              {
-                id: offerId,
-                order_id: orderId,
-                rider_id: riderId,
-                status: 'PENDING',
-                expires_at: new Date(Date.now() - 5_000),
-              },
-            ],
-            rowCount: 1,
-          };
-        }
-        return { rows: [], rowCount: 0 };
+    const pool = {
+      query: vi.fn().mockResolvedValue({
+        rows: [
+          {
+            outcome: 'EXPIRED',
+            offer_status: 'EXPIRED',
+            order_json: null,
+            cancelled_offers: null,
+          },
+        ],
+        rowCount: 1,
       }),
-      release: vi.fn(),
-    };
-
-    const pool = { connect: vi.fn().mockResolvedValue(client) } as unknown as Pool;
+      connect: vi.fn(),
+    } as unknown as Pool;
 
     await expect(acceptDispatchOffer(pool, riderId, offerId)).rejects.toThrowError(/expired/);
-    expect(client.query).toHaveBeenCalledWith(expect.stringContaining("SET status = 'EXPIRED'"), [
+    expect(pool.query).toHaveBeenCalledWith(expect.stringContaining('fast_accept_dispatch_offer'), [
+      riderId,
       offerId,
     ]);
   });
@@ -94,33 +87,21 @@ describe('Dispatch Offers & Concurrency Guards (M4)', () => {
   it('rejects offer acceptance when rider is at capacity', async () => {
     const riderId = '11111111-1111-4111-8111-111111111111';
     const offerId = '33333333-3333-4333-8333-333333333333';
-    const orderId = '44444444-4444-4444-8444-444444444444';
 
-    const client = {
-      query: vi.fn(async (sql: string) => {
-        if (sql.includes('FROM dispatch_offers')) {
-          return {
-            rows: [
-              {
-                id: offerId,
-                order_id: orderId,
-                rider_id: riderId,
-                status: 'PENDING',
-                expires_at: new Date(Date.now() + 20_000),
-              },
-            ],
-            rowCount: 1,
-          };
-        }
-        if (sql.includes('FROM riders WHERE id = $1 FOR UPDATE')) {
-          return { rows: [{ capacity: 2, active_orders: 2 }], rowCount: 1 };
-        }
-        return { rows: [], rowCount: 0 };
+    const pool = {
+      query: vi.fn().mockResolvedValue({
+        rows: [
+          {
+            outcome: 'CAPACITY_EXCEEDED',
+            offer_status: 'PENDING',
+            order_json: null,
+            cancelled_offers: null,
+          },
+        ],
+        rowCount: 1,
       }),
-      release: vi.fn(),
-    };
-
-    const pool = { connect: vi.fn().mockResolvedValue(client) } as unknown as Pool;
+      connect: vi.fn(),
+    } as unknown as Pool;
 
     await expect(acceptDispatchOffer(pool, riderId, offerId)).rejects.toBeInstanceOf(AppError);
   });
@@ -167,5 +148,26 @@ describe('Dispatch Offers & Concurrency Guards (M4)', () => {
       riderId: 'r2',
     });
     expect(res2).toEqual({ expired: false, reEnqueued: false });
+  });
+
+  it('serves active rider offers from Redis cache when synced and filters expired entries', async () => {
+    const riderId = '11111111-1111-4111-8111-111111111111';
+    const pool = { query: vi.fn() } as unknown as Pool;
+    const futureExp = Date.now() + 20_000;
+    const pastExp = Date.now() - 5_000;
+
+    const redis = {
+      get: vi.fn().mockResolvedValue('1'),
+      hgetall: vi.fn().mockResolvedValue({
+        'offer-valid': `order-1|${futureExp}`,
+        'offer-stale': `order-2|${pastExp}`,
+      }),
+      hdel: vi.fn().mockResolvedValue(1),
+    } as unknown as Redis;
+
+    const offers = await getActiveRiderOffers(pool, riderId, redis);
+    expect(offers).toEqual([{ offer_id: 'offer-valid', order_id: 'order-1' }]);
+    expect(pool.query).not.toHaveBeenCalled();
+    expect(redis.hdel).toHaveBeenCalledWith(`rider:offers:${riderId}`, 'offer-stale');
   });
 });

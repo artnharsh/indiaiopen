@@ -4,6 +4,7 @@ export function createRedisClient(redisUrl: string): Redis {
   return new Redis(redisUrl, {
     maxRetriesPerRequest: null,
     enableReadyCheck: true,
+    enableAutoPipelining: true,
     lazyConnect: false,
   });
 }

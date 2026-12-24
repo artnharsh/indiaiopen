@@ -11,7 +11,7 @@ async function main(): Promise<void> {
     await runDatabaseMigrations(env.DATABASE_URL);
   }
 
-  const pool = createDbPool(env.DATABASE_URL);
+  const pool = createDbPool(env.DATABASE_URL, env.PG_POOL_MAX);
   const redis = createRedisClient(env.REDIS_URL);
   const producer = createDispatchQueue(env.REDIS_URL);
 

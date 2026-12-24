@@ -1,6 +1,7 @@
 import type { FastifyPluginAsync } from 'fastify';
 import type { ZodTypeProvider } from 'fastify-type-provider-zod';
 import type { Pool } from 'pg';
+import type { Redis } from 'ioredis';
 import { z } from 'zod';
 import type { Env } from '../../config/env.js';
 import { AppError } from '../../shared/errors/app-error.js';
@@ -9,6 +10,7 @@ import { seedEvalActors } from './eval.service.js';
 interface EvalRoutesOptions {
   env: Env;
   pool: Pool;
+  redis?: Redis;
 }
 
 const createActorsBodySchema = z.object({
@@ -64,7 +66,7 @@ export const evalRoutes: FastifyPluginAsync<EvalRoutesOptions> = async (fastify,
         throw new AppError(404, 'EVAL_HOOKS_DISABLED', 'Eval hooks are disabled on this server');
       }
 
-      const result = await seedEvalActors(opts.pool, opts.env, request.body);
+      const result = await seedEvalActors(opts.pool, opts.env, request.body, opts.redis);
       return reply.status(201).send(result);
     },
   );

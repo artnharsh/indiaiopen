@@ -3,7 +3,7 @@ import type { Redis } from 'ioredis';
 import type { AuthActor } from '../../shared/auth/jwt.js';
 import { AppError } from '../../shared/errors/app-error.js';
 import { assertOrderOwnership, type OrderStatus } from '../orders/orders.state-machine.js';
-import { getRiderLocation, riderIdleKey } from '../riders/riders.location.js';
+import { getRiderLocation, riderActiveOrdersKey, riderIdleKey } from '../riders/riders.location.js';
 import { computeOrderEtaSeconds } from './tracking.eta.js';
 
 export function orderTrackChannel(orderId: string): string {
@@ -29,6 +29,7 @@ export interface TrackingHub {
 
 export function createTrackingHub(redis: Redis): TrackingHub {
   const listenersByChannel = new Map<string, Set<TrackingListener>>();
+  const channelSubscribePromises = new Map<string, Promise<void>>();
   let subscriber: Redis | null = null;
   let subscriberInitPromise: Promise<Redis | null> | null = null;
 
@@ -41,7 +42,11 @@ export function createTrackingHub(redis: Redis): TrackingHub {
     }
 
     subscriberInitPromise = (async () => {
-      const sub = redis.duplicate();
+      const sub = redis.duplicate({
+        enableAutoPipelining: false,
+        enableReadyCheck: false,
+        lazyConnect: true,
+      });
       sub.on('message', (channel, message) => {
         const set = listenersByChannel.get(channel);
         if (!set) return;
@@ -49,6 +54,9 @@ export function createTrackingHub(redis: Redis): TrackingHub {
           fn(message);
         }
       });
+      if (typeof sub.connect === 'function' && sub.status === 'wait') {
+        await sub.connect();
+      }
       subscriber = sub;
       return sub;
     })();
@@ -59,7 +67,6 @@ export function createTrackingHub(redis: Redis): TrackingHub {
   return {
     async subscribe(channel: string, listener: TrackingListener): Promise<() => Promise<void>> {
       let set = listenersByChannel.get(channel);
-      const isFirstListener = !set || set.size === 0;
       if (!set) {
         set = new Set();
         listenersByChannel.set(channel, set);
@@ -67,8 +74,13 @@ export function createTrackingHub(redis: Redis): TrackingHub {
       set.add(listener);
 
       const sub = await ensureSubscriber();
-      if (sub && isFirstListener) {
-        await sub.subscribe(channel);
+      if (sub) {
+        let subPromise = channelSubscribePromises.get(channel);
+        if (!subPromise) {
+          subPromise = sub.subscribe(channel).then(() => {});
+          channelSubscribePromises.set(channel, subPromise);
+        }
+        await subPromise;
       }
 
       let removed = false;
@@ -80,6 +92,7 @@ export function createTrackingHub(redis: Redis): TrackingHub {
         current.delete(listener);
         if (current.size === 0) {
           listenersByChannel.delete(channel);
+          channelSubscribePromises.delete(channel);
           if (sub) {
             await sub.unsubscribe(channel).catch(() => {});
           }
@@ -89,6 +102,10 @@ export function createTrackingHub(redis: Redis): TrackingHub {
 
     async close(): Promise<void> {
       listenersByChannel.clear();
+      channelSubscribePromises.clear();
+      if (!subscriber && subscriberInitPromise) {
+        await subscriberInitPromise.catch(() => {});
+      }
       if (subscriber) {
         const sub = subscriber;
         subscriber = null;
@@ -207,46 +224,82 @@ export async function publishOrderTrackingUpdate(
   await redis.publish(orderTrackChannel(orderId), JSON.stringify(snapshot));
 }
 
+interface CachedActiveRiderOrder {
+  id: string;
+  status: OrderStatus;
+  delivery_lat: number;
+  delivery_lng: number;
+  rest_lat: number;
+  rest_lng: number;
+}
+
+export async function invalidateRiderTrackingCache(
+  redis: Redis | undefined,
+  riderId: string | null | undefined,
+): Promise<void> {
+  if (!redis || !riderId || typeof redis.del !== 'function') return;
+  await redis.del(riderIdleKey(riderId), riderActiveOrdersKey(riderId)).catch(() => {});
+}
+
 export async function publishTrackingForRiderMovement(
   pool: Pool,
   redis: Redis,
   event: { riderId: string; lat: number; lng: number; updatedAtMs: number },
 ): Promise<void> {
   const idleKey = riderIdleKey(event.riderId);
-  if (typeof redis.get === 'function') {
+  const activeKey = riderActiveOrdersKey(event.riderId);
+  let rows: CachedActiveRiderOrder[] | null = null;
+
+  if (typeof redis.mget === 'function') {
+    const [isIdle, cachedJson] = await redis.mget(idleKey, activeKey);
+    if (isIdle === '1') {
+      return;
+    }
+    if (cachedJson) {
+      try {
+        rows = JSON.parse(cachedJson) as CachedActiveRiderOrder[];
+      } catch {
+        rows = null;
+      }
+    }
+  } else if (typeof redis.get === 'function') {
     const isIdle = await redis.get(idleKey);
     if (isIdle === '1') {
       return;
     }
   }
 
-  const activeOrders = await pool.query<{
-    id: string;
-    status: OrderStatus;
-    delivery_lat: number;
-    delivery_lng: number;
-    rest_lat: number;
-    rest_lng: number;
-  }>(
-    `SELECT o.id, o.status, o.delivery_lat, o.delivery_lng,
-            r.lat AS rest_lat, r.lng AS rest_lng
-     FROM orders o
-     JOIN restaurants r ON r.id = o.restaurant_id
-     WHERE o.rider_id = $1 AND o.status IN ('READY', 'PICKED_UP')`,
-    [event.riderId],
-  );
+  if (!rows) {
+    const activeOrders = await pool.query<CachedActiveRiderOrder>(
+      `SELECT o.id, o.status, o.delivery_lat, o.delivery_lng,
+              r.lat AS rest_lat, r.lng AS rest_lng
+       FROM orders o
+       JOIN restaurants r ON r.id = o.restaurant_id
+       WHERE o.rider_id = $1 AND o.status IN ('READY', 'PICKED_UP')`,
+      [event.riderId],
+    );
+    rows = activeOrders.rows;
 
-  if (activeOrders.rows.length === 0) {
-    if (typeof redis.set === 'function') {
-      await redis.set(idleKey, '1', 'EX', 30);
+    if (rows.length === 0) {
+      if (typeof redis.set === 'function') {
+        await redis.set(idleKey, '1', 'EX', 30);
+      }
+      return;
     }
+
+    if (typeof redis.set === 'function') {
+      await redis.set(activeKey, JSON.stringify(rows), 'EX', 15);
+    }
+  }
+
+  if (rows.length === 0) {
     return;
   }
 
   const pipeline = redis.pipeline();
   const updatedAtIso = new Date(event.updatedAtMs).toISOString();
 
-  for (const row of activeOrders.rows) {
+  for (const row of rows) {
     const etaSeconds = computeOrderEtaSeconds({
       status: row.status,
       restaurantLat: Number(row.rest_lat),

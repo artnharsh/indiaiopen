@@ -4,10 +4,20 @@ import type { Pool } from 'pg';
 import type { Redis } from 'ioredis';
 import { z } from 'zod';
 import type { Env } from '../../config/env.js';
-import { assertActorOrAdmin, createAuthenticateHook, requireRoles } from '../../shared/auth/jwt.js';
+import {
+  assertActorOrAdmin,
+  createAuthenticateHook,
+  requireRoles,
+  verifyActorToken,
+} from '../../shared/auth/jwt.js';
 import { AppError } from '../../shared/errors/app-error.js';
 import type { OrderServiceHooks } from '../orders/orders.service.js';
-import { acceptDispatchOffer, getActiveRiderOffers } from '../dispatch/dispatch.service.js';
+import {
+  acceptDispatchOffer,
+  getActiveRiderOffers,
+  riderOffersStreamChannel,
+} from '../dispatch/dispatch.service.js';
+import { createTrackingHub } from '../tracking/tracking.service.js';
 import {
   getRiderLocation,
   recordRiderLocation,
@@ -56,6 +66,11 @@ const offersResponseSchema = z.object({
 export const ridersRoutes: FastifyPluginAsync<RidersRoutesOptions> = async (fastify, opts) => {
   const app = fastify.withTypeProvider<ZodTypeProvider>();
   const authenticate = createAuthenticateHook(opts.env);
+  const offerHub = createTrackingHub(opts.redis);
+
+  fastify.addHook('onClose', async () => {
+    await offerHub.close();
+  });
 
   app.post(
     '/:id/location',
@@ -132,8 +147,113 @@ export const ridersRoutes: FastifyPluginAsync<RidersRoutesOptions> = async (fast
     },
     async (request) => {
       assertActorOrAdmin(request.actor!, request.params.id);
-      const offers = await getActiveRiderOffers(opts.pool, request.params.id);
+      const offers = await getActiveRiderOffers(opts.pool, request.params.id, opts.redis);
       return { offers };
+    },
+  );
+
+  app.get(
+    '/:id/offers/stream',
+    {
+      schema: {
+        tags: ['riders'],
+        summary: 'Subscribe to real-time push dispatch offers for a rider (SSE)',
+        security: [{ bearerAuth: [] }],
+        params: riderParamsSchema,
+        querystring: z.object({ token: z.string().min(1).optional() }),
+      },
+    },
+    async (request, reply) => {
+      const authHeader = request.headers.authorization;
+      const bearerToken =
+        authHeader && authHeader.startsWith('Bearer ')
+          ? authHeader.slice('Bearer '.length).trim()
+          : undefined;
+      const rawToken = bearerToken || request.query.token;
+      if (!rawToken) {
+        throw new AppError(401, 'UNAUTHORIZED', 'Missing authorization token');
+      }
+      const actor = verifyActorToken(rawToken, opts.env);
+      if (actor.role !== 'rider' && actor.role !== 'admin') {
+        throw new AppError(403, 'FORBIDDEN', 'Role is not permitted for this action');
+      }
+      assertActorOrAdmin(actor, request.params.id);
+
+      const channel = riderOffersStreamChannel(request.params.id);
+      const buffered: string[] = [];
+      let snapshotSent = false;
+      let closed = false;
+
+      const unsubscribe = await offerHub.subscribe(channel, (message) => {
+        if (closed) return;
+        if (!snapshotSent) {
+          buffered.push(message);
+        } else if (!reply.raw.writableEnded) {
+          reply.raw.write(`data: ${message}\n\n`);
+        }
+      });
+
+      const onEarlyClose = () => {
+        if (closed) return;
+        closed = true;
+        void unsubscribe();
+      };
+      request.raw.on('close', onEarlyClose);
+
+      let existingOffers;
+      try {
+        existingOffers = await getActiveRiderOffers(opts.pool, request.params.id, opts.redis);
+      } catch (err) {
+        request.raw.off('close', onEarlyClose);
+        closed = true;
+        await unsubscribe();
+        throw err;
+      }
+
+      if (closed || request.raw.destroyed) {
+        closed = true;
+        await unsubscribe();
+        return;
+      }
+
+      reply.hijack();
+      const raw = reply.raw;
+      raw.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache, no-transform',
+        Connection: 'keep-alive',
+        'X-Accel-Buffering': 'no',
+      });
+
+      const writeFrame = (data: string) => {
+        if (!raw.writableEnded) {
+          raw.write(`data: ${data}\n\n`);
+        }
+      };
+
+      writeFrame(JSON.stringify({ type: 'snapshot', offers: existingOffers }));
+      for (const msg of buffered) {
+        writeFrame(msg);
+      }
+      buffered.length = 0;
+      snapshotSent = true;
+
+      const heartbeat = setInterval(() => {
+        if (!raw.writableEnded) {
+          raw.write(': keepalive\n\n');
+        }
+      }, 15_000);
+      heartbeat.unref();
+
+      const cleanup = () => {
+        if (closed) return;
+        closed = true;
+        clearInterval(heartbeat);
+        void unsubscribe();
+      };
+      request.raw.off('close', onEarlyClose);
+      request.raw.on('close', cleanup);
+      raw.on('close', cleanup);
     },
   );
 

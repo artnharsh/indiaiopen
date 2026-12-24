@@ -127,4 +127,51 @@ describe('Rider Location Store (M3)', () => {
     const snap = await getRiderLocation(redis, 'r-1', 60, nowMs);
     expect(snap).toMatchObject({ rider_id: 'r-1', online: false });
   });
+
+  it('uses Redis Lua fast-path in findNearbyOnlineRiders and enforces RBAC on /offers/stream', async () => {
+    const nowMs = 1_700_000_100_000;
+    const redisLua = {
+      eval: vi
+        .fn()
+        .mockResolvedValue(['rider-1', '0.3', '77.595', '12.972', String(nowMs - 5_000)]),
+      ping: vi.fn().mockResolvedValue('PONG'),
+    } as unknown as Redis;
+
+    const nearby = await findNearbyOnlineRiders(redisLua, {
+      lat: 12.9716,
+      lng: 77.5946,
+      radiusKm: 5,
+      offlineSeconds: 60,
+      nowMs,
+    });
+    expect(nearby).toEqual([
+      {
+        riderId: 'rider-1',
+        distanceKm: 0.3,
+        lat: 12.972,
+        lng: 77.595,
+        lastSeenMs: nowMs - 5_000,
+      },
+    ]);
+
+    const pool = { query: vi.fn() } as unknown as Pool;
+    const app = await buildApp({ env: testEnv, pool, redis: redisLua });
+    const riderA = '11111111-1111-4111-8111-111111111111';
+    const riderB = '22222222-2222-4222-8222-222222222222';
+    const tokenA = signActorToken({ id: riderA, role: 'rider' }, testEnv);
+
+    const noAuth = await app.inject({
+      method: 'GET',
+      url: `/api/riders/${riderA}/offers/stream`,
+    });
+    expect(noAuth.statusCode).toBe(401);
+
+    const forbidden = await app.inject({
+      method: 'GET',
+      url: `/api/riders/${riderB}/offers/stream?token=${tokenA}`,
+    });
+    expect(forbidden.statusCode).toBe(403);
+
+    await app.close();
+  });
 });

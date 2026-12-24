@@ -7,6 +7,7 @@ export type DispatchJobData =
       type: 'dispatch-order';
       orderId: string;
       retryCount?: number;
+      coords?: { lat: number; lng: number };
     }
   | {
       type: 'offer-timeout';
@@ -16,7 +17,12 @@ export type DispatchJobData =
     };
 
 export interface DispatchProducer {
-  enqueueDispatchOrder(orderId: string, delayMs?: number, retryCount?: number): Promise<void>;
+  enqueueDispatchOrder(
+    orderId: string,
+    delayMs?: number,
+    retryCount?: number,
+    coords?: { lat: number; lng: number },
+  ): Promise<void>;
   enqueueOfferTimeout(
     offerId: string,
     orderId: string,
@@ -32,11 +38,13 @@ export function parseRedisConnection(redisUrl: string): {
   password?: string;
   username?: string;
   db?: number;
+  enableReadyCheck: boolean;
 } {
   const url = new URL(redisUrl);
   return {
     host: url.hostname,
     port: url.port ? Number(url.port) : 6379,
+    enableReadyCheck: false,
     ...(url.password ? { password: decodeURIComponent(url.password) } : {}),
     ...(url.username ? { username: decodeURIComponent(url.username) } : {}),
     ...(url.pathname && url.pathname.length > 1 ? { db: Number(url.pathname.slice(1)) || 0 } : {}),
@@ -47,16 +55,21 @@ export function createDispatchQueue(redisUrl: string): DispatchProducer {
   const queue = new Queue<DispatchJobData>(DISPATCH_QUEUE_NAME, {
     connection: parseRedisConnection(redisUrl),
     defaultJobOptions: {
-      removeOnComplete: 500,
-      removeOnFail: 500,
+      removeOnComplete: true,
+      removeOnFail: 100,
     },
   });
 
   return {
-    async enqueueDispatchOrder(orderId: string, delayMs = 0, retryCount = 0): Promise<void> {
+    async enqueueDispatchOrder(
+      orderId: string,
+      delayMs = 0,
+      retryCount = 0,
+      coords?: { lat: number; lng: number },
+    ): Promise<void> {
       await queue.add(
         'dispatch-order',
-        { type: 'dispatch-order', orderId, retryCount },
+        { type: 'dispatch-order', orderId, retryCount, ...(coords ? { coords } : {}) },
         delayMs > 0 ? { delay: delayMs } : undefined,
       );
     },

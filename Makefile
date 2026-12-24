@@ -1,4 +1,4 @@
-.PHONY: help install up down logs migrate seed dev worker build start start-worker typecheck lint format test test-int sim sim-300 docker-up docker-down docker-build
+.PHONY: help install up down logs migrate seed dev worker build start start-worker start-cluster typecheck lint format test test-int sim sim-300 sim-stream docker-up docker-down docker-build
 
 help:
 	@echo "Tomato Live — Available Make Targets:"
@@ -13,6 +13,7 @@ help:
 	@echo "  make build         Compile TypeScript to dist/"
 	@echo "  make start         Run compiled API server (dist/server.js)"
 	@echo "  make start-worker  Run compiled worker (dist/worker.js)"
+	@echo "  make start-cluster Run multi-core API + worker cluster (dist/cluster.js)"
 	@echo "  make typecheck     Run TypeScript typecheck"
 	@echo "  make lint          Run ESLint"
 	@echo "  make format        Format files with Prettier"
@@ -57,6 +58,9 @@ start:
 start-worker:
 	npm run start:worker
 
+start-cluster:
+	npm run start:cluster
+
 typecheck:
 	npm run typecheck
 
@@ -77,6 +81,9 @@ sim:
 
 sim-300:
 	SIM_ORDERS=300 SIM_RIDERS=100 npm run sim
+
+sim-stream:
+	SIM_ORDERS=300 SIM_RIDERS=100 SIM_USE_STREAM=true npm run sim
 
 docker-up:
 	docker compose --profile full up -d --build

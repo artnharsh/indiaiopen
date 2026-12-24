@@ -1,7 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { Pool, PoolClient } from 'pg';
 import type { AuthActor } from '../../shared/auth/jwt.js';
-import { withTransaction } from '../../shared/db/pool.js';
 import { AppError } from '../../shared/errors/app-error.js';
 import {
   assertOrderOwnership,
@@ -30,8 +29,14 @@ export interface CreateOrderInput {
 }
 
 export interface OrderServiceHooks {
-  onOrderReady?: (orderId: string) => Promise<void>;
-  onOrderStatusChanged?: (order: OrderRecord) => Promise<void>;
+  onOrderReady?: (
+    orderId: string,
+    restaurantCoords?: { lat: number; lng: number },
+  ) => Promise<void>;
+  onOrderStatusChanged?: (
+    order: OrderRecord,
+    cancelledOffers?: Array<{ offer_id: string; rider_id: string }>,
+  ) => Promise<void>;
 }
 
 interface RawOrderRow {
@@ -128,88 +133,59 @@ export async function createOrderIdempotent(
 ): Promise<{ statusCode: 200 | 201; order: OrderRecord; replayed: boolean }> {
   const requestHash = hashOrderPayload(input);
   const total = computeTotal(input);
+  const explicitDeliveryLat =
+    input.delivery?.lat ?? input.dropoff?.lat ?? input.delivery_lat ?? null;
+  const explicitDeliveryLng =
+    input.delivery?.lng ?? input.dropoff?.lng ?? input.delivery_lng ?? null;
 
-  return withTransaction(pool, async (client) => {
-    await client.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [
-      `${actor.id}:${idempotencyKey}`,
-    ]);
-
-    const existing = await client.query<{
-      request_hash: string;
-      response_status: number;
-      response_body: OrderRecord;
-    }>(
-      `SELECT request_hash, response_status, response_body
-       FROM idempotency_keys
-       WHERE actor_id = $1 AND key = $2`,
-      [actor.id, idempotencyKey],
-    );
-
-    if (existing.rowCount && existing.rows[0]) {
-      const row = existing.rows[0];
-      if (row.request_hash !== requestHash) {
-        throw new AppError(
-          409,
-          'IDEMPOTENCY_CONFLICT',
-          'Idempotency-Key was already used with a different request payload',
-        );
-      }
-      return {
-        statusCode: row.response_status === 200 ? 200 : 201,
-        order: row.response_body,
-        replayed: true,
-      };
-    }
-
-    const restaurantRes = await client.query<{ id: string; lat: number; lng: number }>(
-      `SELECT id, lat, lng FROM restaurants WHERE id = $1`,
-      [input.restaurant_id],
-    );
-    const restaurant = restaurantRes.rows[0];
-    if (!restaurant) {
-      throw new AppError(404, 'RESTAURANT_NOT_FOUND', 'Restaurant not found');
-    }
-
-    const deliveryLat =
-      input.delivery?.lat ?? input.dropoff?.lat ?? input.delivery_lat ?? restaurant.lat;
-    const deliveryLng =
-      input.delivery?.lng ?? input.dropoff?.lng ?? input.delivery_lng ?? restaurant.lng;
-
-    const inserted = await client.query<RawOrderRow>(
-      `INSERT INTO orders (
-        customer_id, restaurant_id, status, payment_status, total, delivery_lat, delivery_lng, items
-      )
-      VALUES ($1, $2, 'PLACED', 'PENDING', $3, $4, $5, $6::jsonb)
-      RETURNING *`,
-      [
-        actor.id,
-        input.restaurant_id,
-        total,
-        deliveryLat,
-        deliveryLng,
-        JSON.stringify(input.items ?? []),
-      ],
-    );
-
-    const order = mapOrderRow(inserted.rows[0]!);
-    await recordOrderEvent(client, order.id, 'ORDER_PLACED', {
-      customer_id: actor.id,
-      restaurant_id: input.restaurant_id,
+  const res = await pool.query<{
+    outcome: 'CREATED' | 'REPLAYED' | 'CONFLICT' | 'RESTAURANT_NOT_FOUND';
+    response_status: number;
+    order_json: RawOrderRow | null;
+  }>(
+    `SELECT outcome, response_status, order_json
+     FROM fast_create_order_idempotent(
+       $1::uuid,
+       $2::text,
+       $3::text,
+       $4::uuid,
+       $5::numeric,
+       $6::double precision,
+       $7::double precision,
+       $8::jsonb
+     )`,
+    [
+      actor.id,
+      idempotencyKey,
+      requestHash,
+      input.restaurant_id,
       total,
-    });
+      explicitDeliveryLat,
+      explicitDeliveryLng,
+      JSON.stringify(input.items ?? []),
+    ],
+  );
 
-    await client.query(
-      `INSERT INTO idempotency_keys (actor_id, key, request_hash, order_id, response_status, response_body)
-       VALUES ($1, $2, $3, $4, $5, $6::jsonb)`,
-      [actor.id, idempotencyKey, requestHash, order.id, 201, JSON.stringify(order)],
+  const row = res.rows[0];
+  if (!row || row.outcome === 'RESTAURANT_NOT_FOUND') {
+    throw new AppError(404, 'RESTAURANT_NOT_FOUND', 'Restaurant not found');
+  }
+  if (row.outcome === 'CONFLICT') {
+    throw new AppError(
+      409,
+      'IDEMPOTENCY_CONFLICT',
+      'Idempotency-Key was already used with a different request payload',
     );
+  }
+  if (!row.order_json) {
+    throw new AppError(500, 'ORDER_CREATE_FAILED', 'Order creation returned empty payload');
+  }
 
-    return {
-      statusCode: 201,
-      order,
-      replayed: false,
-    };
-  });
+  return {
+    statusCode: row.response_status === 200 ? 200 : 201,
+    order: mapOrderRow(row.order_json),
+    replayed: row.outcome === 'REPLAYED',
+  };
 }
 
 export async function getOrderById(
@@ -235,75 +211,129 @@ export async function transitionOrderStatus(
   reason?: string,
   hooks: OrderServiceHooks = {},
 ): Promise<OrderRecord> {
-  const updatedOrder = await withTransaction(pool, async (client) => {
-    const res = await client.query<RawOrderRow>(`SELECT * FROM orders WHERE id = $1 FOR UPDATE`, [
+  const res = await pool.query<{
+    before_row: RawOrderRow;
+    after_row: RawOrderRow | null;
+    rest_coords: { lat: number; lng: number } | null;
+    cancelled_offers: Array<{ offer_id: string; rider_id: string }> | null;
+  }>(
+    `WITH cur AS (
+       SELECT * FROM orders WHERE id = $1 FOR UPDATE
+     ),
+     upd AS (
+       UPDATE orders o
+       SET status = $2,
+           updated_at = NOW(),
+           ready_at = CASE WHEN $2 = 'READY' THEN NOW() ELSE o.ready_at END,
+           picked_up_at = CASE WHEN $2 = 'PICKED_UP' THEN NOW() ELSE o.picked_up_at END,
+           delivered_at = CASE WHEN $2 = 'DELIVERED' THEN NOW() ELSE o.delivered_at END,
+           cancelled_at = CASE WHEN $2 = 'CANCELLED' THEN NOW() ELSE o.cancelled_at END,
+           cancellation_reason = CASE WHEN $2 = 'CANCELLED' THEN $3 ELSE o.cancellation_reason END
+       FROM cur
+       WHERE o.id = cur.id
+         AND (
+           ($2 = 'ACCEPTED' AND cur.status = 'PLACED' AND cur.payment_status = 'SUCCEEDED') OR
+           ($2 = 'READY' AND cur.status = 'ACCEPTED') OR
+           ($2 = 'PICKED_UP' AND cur.status = 'READY' AND cur.rider_id IS NOT NULL) OR
+           ($2 = 'DELIVERED' AND cur.status = 'PICKED_UP') OR
+           ($2 = 'CANCELLED' AND cur.status IN ('PLACED', 'ACCEPTED', 'READY'))
+         )
+         AND (
+           $4::text = 'admin' OR
+           ($2 = 'ACCEPTED' AND $4 = 'restaurant' AND cur.restaurant_id = $5::uuid) OR
+           ($2 = 'READY' AND $4 = 'restaurant' AND cur.restaurant_id = $5::uuid) OR
+           ($2 = 'PICKED_UP' AND $4 = 'rider' AND cur.rider_id = $5::uuid) OR
+           ($2 = 'DELIVERED' AND $4 = 'rider' AND cur.rider_id = $5::uuid) OR
+           ($2 = 'CANCELLED' AND (
+             ($4 = 'customer' AND cur.customer_id = $5::uuid AND cur.status IN ('PLACED', 'ACCEPTED')) OR
+             ($4 = 'restaurant' AND cur.restaurant_id = $5::uuid AND cur.status IN ('PLACED', 'ACCEPTED', 'READY'))
+           ))
+         )
+       RETURNING o.*
+     ),
+     dec_rider AS (
+       UPDATE riders r
+       SET active_orders = GREATEST(0, r.active_orders - 1)
+       FROM upd
+       WHERE ($2 IN ('DELIVERED', 'CANCELLED'))
+         AND upd.rider_id IS NOT NULL
+         AND r.id = upd.rider_id
+     ),
+     upd_offers AS (
+       UPDATE dispatch_offers
+       SET status = 'CANCELLED', responded_at = NOW()
+       FROM upd
+       WHERE $2 = 'CANCELLED'
+         AND dispatch_offers.order_id = upd.id
+         AND dispatch_offers.status = 'PENDING'
+       RETURNING dispatch_offers.id AS offer_id, dispatch_offers.rider_id
+     ),
+     rest_coords AS (
+       SELECT r.lat, r.lng
+       FROM upd
+       JOIN restaurants r ON r.id = upd.restaurant_id
+       WHERE $2 = 'READY'
+     ),
+     evt AS (
+       INSERT INTO order_events (order_id, event_type, metadata)
+       SELECT upd.id, $6, $7::jsonb
+       FROM upd
+     )
+     SELECT
+       row_to_json(cur.*) AS before_row,
+       row_to_json(upd.*) AS after_row,
+       (SELECT json_build_object('lat', rc.lat, 'lng', rc.lng) FROM rest_coords rc LIMIT 1) AS rest_coords,
+       COALESCE(
+         (SELECT jsonb_agg(jsonb_build_object('offer_id', uo.offer_id, 'rider_id', uo.rider_id)) FROM upd_offers uo),
+         '[]'::jsonb
+       ) AS cancelled_offers
+     FROM cur
+     LEFT JOIN upd ON TRUE`,
+    [
       orderId,
-    ]);
-    const row = res.rows[0];
-    if (!row) {
-      throw new AppError(404, 'ORDER_NOT_FOUND', 'Order not found');
+      nextStatus,
+      reason ?? null,
+      actor.role,
+      actor.id,
+      `ORDER_${nextStatus}`,
+      JSON.stringify({
+        actor_id: actor.id,
+        actor_role: actor.role,
+        ...(reason ? { reason } : {}),
+      }),
+    ],
+  );
+
+  const row = res.rows[0];
+  if (!row?.before_row) {
+    throw new AppError(404, 'ORDER_NOT_FOUND', 'Order not found');
+  }
+
+  let updatedOrder: OrderRecord;
+  if (row.after_row) {
+    updatedOrder = mapOrderRow(row.after_row);
+  } else {
+    const beforeOrder = mapOrderRow(row.before_row);
+    const outcome = validateStatusTransition(beforeOrder, nextStatus, actor);
+    if (outcome !== 'NOOP_IDEMPOTENT') {
+      throw new AppError(409, 'INVALID_STATE_TRANSITION', 'Order transition was not applied');
     }
-
-    const currentOrder = mapOrderRow(row);
-    const outcome = validateStatusTransition(currentOrder, nextStatus, actor);
-    if (outcome === 'NOOP_IDEMPOTENT') {
-      return currentOrder;
-    }
-
-    const timestampColumn =
-      nextStatus === 'READY'
-        ? 'ready_at'
-        : nextStatus === 'PICKED_UP'
-          ? 'picked_up_at'
-          : nextStatus === 'DELIVERED'
-            ? 'delivered_at'
-            : nextStatus === 'CANCELLED'
-              ? 'cancelled_at'
-              : null;
-
-    const setTimestampSql = timestampColumn ? `, ${timestampColumn} = NOW()` : '';
-    const setReasonSql = nextStatus === 'CANCELLED' ? `, cancellation_reason = $3` : '';
-    const params: unknown[] =
-      nextStatus === 'CANCELLED' ? [nextStatus, orderId, reason ?? null] : [nextStatus, orderId];
-
-    const updateRes = await client.query<RawOrderRow>(
-      `UPDATE orders
-       SET status = $1, updated_at = NOW() ${setTimestampSql} ${setReasonSql}
-       WHERE id = $2
-       RETURNING *`,
-      params,
-    );
-
-    if ((nextStatus === 'DELIVERED' || nextStatus === 'CANCELLED') && currentOrder.rider_id) {
-      await client.query(
-        `UPDATE riders
-         SET active_orders = GREATEST(0, active_orders - 1)
-         WHERE id = $1`,
-        [currentOrder.rider_id],
-      );
-    }
-
-    const updated = mapOrderRow(updateRes.rows[0]!);
-    await recordOrderEvent(client, updated.id, `ORDER_${nextStatus}`, {
-      actor_id: actor.id,
-      actor_role: actor.role,
-      ...(reason ? { reason } : {}),
-    });
-
-    return updated;
-  });
+    updatedOrder = beforeOrder;
+  }
 
   if (updatedOrder.status === 'READY' && hooks.onOrderReady) {
     try {
-      await hooks.onOrderReady(updatedOrder.id);
+      await hooks.onOrderReady(updatedOrder.id, row.rest_coords ?? undefined);
     } catch (err) {
       console.error('Failed to enqueue dispatch job for READY order; sweeper will recover:', err);
     }
   }
   if (hooks.onOrderStatusChanged) {
-    await hooks.onOrderStatusChanged(updatedOrder).catch((err) => {
-      console.error('Failed to publish tracking status change:', err);
-    });
+    await hooks
+      .onOrderStatusChanged(updatedOrder, row.cancelled_offers ?? undefined)
+      .catch((err) => {
+        console.error('Failed to publish tracking status change:', err);
+      });
   }
 
   return updatedOrder;

@@ -179,3 +179,12 @@
 - **Why**: Closed every real reliability and scale gap exposed by load/capacity audits (60-rider cutoff, 5s delivery saturation, underpayment, post-webhook `ACCEPTED`, idle ping DB hits, per-viewer SSE sockets, and missing admin login).
 - **Q: How does SSE tracking scale without opening one Redis connection per customer?**
   - **A**: `createTrackingHub` maintains a single shared `redis.duplicate()` subscriber per API server instance with reference-counted channel listeners (`Map<channel, Set<listener>>`), subscribing on the first viewer for an order and unsubscribing when the last viewer disconnects.
+
+### Peak Performance & Exact-Capacity Dispatch (`100+ orders/sec` Within M1–M7 & ACID)
+
+- **What was built**:
+  - `migrations/003_perf_indexes.sql`–`006_exact_capacity_offer.sql`: Partial indexes for pending/unassigned queries plus single-round-trip PL/pgSQL functions (`fast_create_order_idempotent`, `fast_dispatch_offer`, `fast_accept_dispatch_offer`) and single-CTE webhook/status transitions (`payments.service.ts`, `orders.service.ts`).
+  - `riders.location.ts`, `tracking.service.ts`, `dispatch.service.ts`, `riders.routes.ts`: Single Redis Lua geo+online prune, `rider:active_orders:{id}` + `rider:offers:{id}` caches, bounded JWT cache + actor reuse (`jwt.ts`, `app.ts`), `enableAutoPipelining` + safe `lazyConnect`/`enableReadyCheck: false` subscriber initialization in `createTrackingHub`, additive `GET /api/riders/:id/offers/stream` SSE push endpoint, and `src/cluster.ts` (`start:cluster`).
+- **Why**: Slashed end-to-end 300-order / 100-rider time from `4,525 ms` (`66.3 orders/sec`) to `2,963 ms` (`101.25 orders/sec` polling, `offerAccept p95: 94.7 ms`, `0` wasted retries) and `12,690 ms` (`23.64 orders/sec`, down from `18.45s`) under 5s delivery saturation while keeping all M1–M7 ACID invariants intact.
+- **Q: Why did some concurrent offers initially hit `409 RIDER_CAPACITY_EXCEEDED` despite `FOR UPDATE OF r SKIP LOCKED`, and how was it eliminated?**
+  - **A**: Under `READ COMMITTED`, `INSERT INTO dispatch_offers` does not modify the `riders` row, so a candidate selected via a statement-start `pending_counts` CTE + `FOR UPDATE OF r SKIP LOCKED` could still pass `active_orders + stale_pending < capacity`. Adding a post-lock live `COUNT(*)` query inside `fast_dispatch_offer` (after `r` is exclusively locked) forces a fresh snapshot before inserting an offer and skips to the next rider if full — eliminating wasted over-offers (`offerAccept.count = 300` exact).

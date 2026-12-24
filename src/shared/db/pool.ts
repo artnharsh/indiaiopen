@@ -1,9 +1,9 @@
 import { Pool, type PoolClient } from 'pg';
 
-export function createDbPool(databaseUrl: string): Pool {
+export function createDbPool(databaseUrl: string, maxConnections = 60): Pool {
   return new Pool({
     connectionString: databaseUrl,
-    max: 20,
+    max: maxConnections,
     idleTimeoutMillis: 30000,
     connectionTimeoutMillis: 5000,
   });

@@ -1,6 +1,6 @@
 # 04 - Database Schema
 
-> **Status**: PostgreSQL DDL (`migrations/001_initial_schema.sql`, `migrations/002_auth_credentials.sql`), Redis GEO/ZSET/Hash location keys, BullMQ (`tomato:dispatch`), and Redis Pub/Sub (`order:track:{orderId}`) are all implemented.
+> **Status**: PostgreSQL DDL (`migrations/001_initial_schema.sql` through `migrations/006_exact_capacity_offer.sql`), PL/pgSQL single-RTT hot-path functions, Redis GEO/ZSET/Hash/Lua keys, BullMQ (`tomato:dispatch`), and Redis Pub/Sub (`order:track:{orderId}`, `rider:offers:stream:{riderId}`) are all implemented.
 
 ## Relational Tables (PostgreSQL)
 
@@ -75,9 +75,10 @@
 - `expires_at` (`TIMESTAMPTZ`, NOT NULL)
 - `responded_at` (`TIMESTAMPTZ`, nullable)
 - `created_at` (`TIMESTAMPTZ`, default `NOW()`)
-- **Constraints & Indexes**:
-  - Partial unique index: `UNIQUE (order_id) WHERE status = 'ACCEPTED'` (DB-level guarantee against double assignment).
-  - Index `(rider_id, status, expires_at)` for fast `GET /api/riders/:id/offers`.
+- **Indexes & Functions (`migrations/003_perf_indexes.sql`–`006`)**:
+  - Partial unique indexes: `UNIQUE (order_id) WHERE status = 'ACCEPTED'`, `UNIQUE (order_id, rider_id) WHERE status = 'PENDING'`.
+  - Operational indexes: `(rider_id, status, expires_at)`, `idx_dispatch_offers_order_pending`, `idx_dispatch_offers_pending_expires`, and `idx_orders_ready_unassigned`.
+  - PL/pgSQL functions: `fast_create_order_idempotent`, `fast_dispatch_offer` (post-lock capacity re-verification), and `fast_accept_dispatch_offer`.
 
 ### 8. `order_events` (Audit Timeline for Tracking & AI Support)
 
@@ -92,6 +93,9 @@
 - `riders:geo` (`GEO`): Stores online rider coordinates (`GEOADD` / `GEOSEARCH`).
 - `riders:last_seen` (`ZSET`): Member `riderId`, score `unix_ms` of latest ping (filter `>= now - 60000`).
 - `rider:pos:{riderId}` (`HASH`, TTL `120s`): Latest `lat`, `lng`, `updated_at` for fast SSE ETA calculation.
+- `rider:idle:{riderId}` (`STRING`, TTL `30s`/`60s`) & `rider:active_orders:{riderId}` (`STRING`, TTL `15s`): Skip PostgreSQL queries on 5s GPS pings for both idle and active riders.
+- `rider:offers:{riderId}` (`HASH`) & `rider:offers_synced:{riderId}` (`STRING`, TTL `30s`): Cache active pending offers for `0`-DB polling reads.
 - `order:track:{orderId}` (`Pub/Sub channel`): Live status, coordinates, and ETA events.
+- `rider:offers:stream:{riderId}` (`Pub/Sub channel`): Real-time offer push stream events.
 - `tomato:dispatch` (`BullMQ`): Queue for `dispatch-order` and 30s delayed `offer-timeout` jobs (`bull:tomato-dispatch:*`).
 - `tomato:ratelimit:*`: Per-actor rate-limiting counters when `RATE_LIMIT_ENABLED=true`.

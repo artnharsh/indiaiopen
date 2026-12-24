@@ -53,9 +53,22 @@ describe('G1 Integration Tests: Dispatch Races, Timeouts, Webhooks & Idempotency
 
   async function cleanupAllState() {
     await pool.query('TRUNCATE users CASCADE');
-    const posKeys = await redis.keys('rider:pos:*');
-    const idleKeys = await redis.keys('rider:idle:*');
-    const keysToDelete = [RIDERS_GEO_KEY, RIDERS_LAST_SEEN_KEY, ...posKeys, ...idleKeys];
+    const [posKeys, idleKeys, activeKeys, offerKeys, syncedKeys] = await Promise.all([
+      redis.keys('rider:pos:*'),
+      redis.keys('rider:idle:*'),
+      redis.keys('rider:active_orders:*'),
+      redis.keys('rider:offers:*'),
+      redis.keys('rider:offers_synced:*'),
+    ]);
+    const keysToDelete = [
+      RIDERS_GEO_KEY,
+      RIDERS_LAST_SEEN_KEY,
+      ...posKeys,
+      ...idleKeys,
+      ...activeKeys,
+      ...offerKeys,
+      ...syncedKeys,
+    ];
     if (keysToDelete.length > 0) {
       await redis.del(...keysToDelete);
     }

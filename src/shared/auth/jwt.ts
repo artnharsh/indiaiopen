@@ -14,7 +14,17 @@ export interface AuthActor {
 interface JwtClaims {
   sub: string;
   role: Role;
+  exp?: number;
 }
+
+interface CachedTokenEntry {
+  actor: AuthActor;
+  validUntilMs: number;
+}
+
+const TOKEN_CACHE_MAX_SIZE = 20_000;
+const TOKEN_CACHE_TTL_MS = 30_000;
+const verifiedTokenCache = new Map<string, CachedTokenEntry>();
 
 declare module 'fastify' {
   interface FastifyRequest {
@@ -30,6 +40,16 @@ export function signActorToken(actor: AuthActor, env: Env): string {
 }
 
 export function verifyActorToken(token: string, env: Env): AuthActor {
+  const now = Date.now();
+  const cacheKey = `${env.JWT_SECRET}:${token}`;
+  const cached = verifiedTokenCache.get(cacheKey);
+  if (cached) {
+    if (cached.validUntilMs > now) {
+      return cached.actor;
+    }
+    verifiedTokenCache.delete(cacheKey);
+  }
+
   try {
     const decoded = jwt.verify(token, env.JWT_SECRET) as Partial<JwtClaims>;
     if (
@@ -40,10 +60,19 @@ export function verifyActorToken(token: string, env: Env): AuthActor {
     ) {
       throw new AppError(401, 'UNAUTHORIZED', 'Invalid token claims');
     }
-    return {
+    const actor: AuthActor = {
       id: decoded.sub,
       role: decoded.role as Role,
     };
+    const expMs = typeof decoded.exp === 'number' ? decoded.exp * 1000 : now + TOKEN_CACHE_TTL_MS;
+    const validUntilMs = Math.min(expMs, now + TOKEN_CACHE_TTL_MS);
+    if (validUntilMs > now) {
+      if (verifiedTokenCache.size >= TOKEN_CACHE_MAX_SIZE) {
+        verifiedTokenCache.clear();
+      }
+      verifiedTokenCache.set(cacheKey, { actor, validUntilMs });
+    }
+    return actor;
   } catch (err) {
     if (err instanceof AppError) {
       throw err;
@@ -54,6 +83,9 @@ export function verifyActorToken(token: string, env: Env): AuthActor {
 
 export function createAuthenticateHook(env: Env) {
   return async function authenticate(request: FastifyRequest): Promise<void> {
+    if (request.actor) {
+      return;
+    }
     const authHeader = request.headers.authorization;
     if (!authHeader || !authHeader.startsWith('Bearer ')) {
       throw new AppError(401, 'UNAUTHORIZED', 'Missing Bearer authorization header');

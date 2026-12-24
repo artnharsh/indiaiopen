@@ -126,6 +126,45 @@ export function riderIdleKey(riderId: string): string {
   return `rider:idle:${riderId}`;
 }
 
+export function riderActiveOrdersKey(riderId: string): string {
+  return `rider:active_orders:${riderId}`;
+}
+
+const FIND_NEARBY_ONLINE_RIDERS_LUA = `
+local raw = redis.call('GEOSEARCH', KEYS[1], 'FROMLONLAT', ARGV[1], ARGV[2], 'BYRADIUS', ARGV[3], 'km', 'ASC', 'WITHDIST', 'WITHCOORD', 'COUNT', ARGV[4])
+if #raw == 0 then
+  return {}
+end
+local cutoff = tonumber(ARGV[5])
+local out = {}
+local stale = {}
+for i = 1, #raw do
+  local entry = raw[i]
+  local id = entry[1]
+  local dist = entry[2]
+  local coord = entry[3]
+  local score = redis.call('ZSCORE', KEYS[2], id)
+  local seen = score and tonumber(score) or nil
+  if not seen or seen <= cutoff then
+    stale[#stale + 1] = id
+  else
+    out[#out + 1] = id
+    out[#out + 1] = dist
+    out[#out + 1] = coord[1]
+    out[#out + 1] = coord[2]
+    out[#out + 1] = tostring(seen)
+  end
+end
+if #stale > 0 then
+  for i = 1, #stale, 500 do
+    local chunkEnd = math.min(i + 499, #stale)
+    redis.call('ZREM', KEYS[1], unpack(stale, i, chunkEnd))
+    redis.call('ZREM', KEYS[2], unpack(stale, i, chunkEnd))
+  end
+end
+return out
+`;
+
 export async function findNearbyOnlineRiders(
   redis: Redis,
   params: {
@@ -139,6 +178,33 @@ export async function findNearbyOnlineRiders(
 ): Promise<NearbyRider[]> {
   const nowMs = params.nowMs ?? Date.now();
   const limit = params.limit ?? 2000;
+  const cutoffMs = nowMs - params.offlineSeconds * 1000;
+
+  if (typeof redis.eval === 'function') {
+    const flat = (await redis.eval(
+      FIND_NEARBY_ONLINE_RIDERS_LUA,
+      2,
+      RIDERS_GEO_KEY,
+      RIDERS_LAST_SEEN_KEY,
+      String(params.lng),
+      String(params.lat),
+      String(params.radiusKm),
+      String(limit),
+      String(cutoffMs),
+    )) as string[];
+
+    const onlineRiders: NearbyRider[] = [];
+    for (let i = 0; i + 4 < flat.length; i += 5) {
+      onlineRiders.push({
+        riderId: flat[i]!,
+        distanceKm: Number(flat[i + 1]),
+        lng: Number(flat[i + 2]),
+        lat: Number(flat[i + 3]),
+        lastSeenMs: Number(flat[i + 4]),
+      });
+    }
+    return onlineRiders;
+  }
 
   const rawResults = (await redis.geosearch(
     RIDERS_GEO_KEY,
@@ -162,7 +228,6 @@ export async function findNearbyOnlineRiders(
   const candidateIds = rawResults.map(([id]) => id);
   const scores = await redis.zmscore(RIDERS_LAST_SEEN_KEY, ...candidateIds);
 
-  const cutoffMs = nowMs - params.offlineSeconds * 1000;
   const onlineRiders: NearbyRider[] = [];
   const staleIds: string[] = [];
 

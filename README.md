@@ -6,19 +6,19 @@ High-throughput order dispatch and real-time rider tracking backend built with *
 
 ## Feature Status
 
-| Requirement    | Description                                                                                                                                 | Status                                                                    |
-| :------------- | :------------------------------------------------------------------------------------------------------------------------------------------ | :------------------------------------------------------------------------ |
-| **M1**         | JWT auth & RBAC (`customer`, `restaurant`, `rider`, `admin`), Zod validation, consistent `AppError` JSON envelope, OpenAPI `/docs`          | Implemented & Tested                                                      |
-| **M2**         | Order state machine (`PLACED → ACCEPTED → READY → PICKED_UP → DELIVERED` + `CANCELLED`) & idempotent `POST /api/orders` (`Idempotency-Key`) | Implemented & Tested                                                      |
-| **M3**         | High-frequency 5s rider GPS ingestion (`Redis GEOADD` + `ZSET last_seen`), 60s offline detection & pruning                                  | Implemented & Tested                                                      |
-| **M4**         | Decoupled BullMQ async dispatch worker (`src/worker.ts`), 30s offer timeout cascade, zero double assignment & strict capacity enforcement   | Implemented & Tested                                                      |
-| **M5**         | Live SSE tracking (`GET /api/orders/:id/track`) with Redis Pub/Sub & Haversine dynamic ETA                                                  | Implemented & Tested                                                      |
-| **M6**         | Raw-body HMAC-SHA256 payment webhook (`POST /api/payments/webhook`), replay window, idempotent `payment_events`, payment-gated acceptance   | Implemented & Tested                                                      |
-| **M7**         | Grounded AI support (`POST /api/support/ask`) via `@google/genai` tool calls + ops delay classifier (`GET /api/support/ops/delays`)         | Implemented & Tested                                                      |
-| **Eval Hooks** | Env-gated `POST /api/eval/actors`, `GET /api/riders/:id/offers`, `POST /api/payments/webhook`                                               | Implemented & Tested                                                      |
-| **G1**         | Integration test suite for dispatch races, concurrent idempotency, 60s offline exclusion & timeout cascades                                 | 7/7 Passing                                                               |
-| **G2**         | 100-rider moving GPS & 200–300 order load simulator (`scripts/simulate.ts`)                                                                 | Verified (`4.53s` burst / `18.45s` @ 5s delivery, `0` double assignments) |
-| **Bonus**      | Env-toggleable Redis rate limiting (`RATE_LIMIT_ENABLED`, per-actor JWT keying)                                                             | Implemented & Tested                                                      |
+| Requirement    | Description                                                                                                                                 | Status                                                                                              |
+| :------------- | :------------------------------------------------------------------------------------------------------------------------------------------ | :-------------------------------------------------------------------------------------------------- |
+| **M1**         | JWT auth & RBAC (`customer`, `restaurant`, `rider`, `admin`), Zod validation, consistent `AppError` JSON envelope, OpenAPI `/docs`          | Implemented & Tested                                                                                |
+| **M2**         | Order state machine (`PLACED → ACCEPTED → READY → PICKED_UP → DELIVERED` + `CANCELLED`) & idempotent `POST /api/orders` (`Idempotency-Key`) | Implemented & Tested                                                                                |
+| **M3**         | High-frequency 5s rider GPS ingestion (`Redis GEOADD` + `ZSET last_seen`), 60s offline detection & pruning                                  | Implemented & Tested                                                                                |
+| **M4**         | Decoupled BullMQ async dispatch worker (`src/worker.ts`), 30s offer timeout cascade, zero double assignment & strict capacity enforcement   | Implemented & Tested                                                                                |
+| **M5**         | Live SSE tracking (`GET /api/orders/:id/track`) with Redis Pub/Sub & Haversine dynamic ETA                                                  | Implemented & Tested                                                                                |
+| **M6**         | Raw-body HMAC-SHA256 payment webhook (`POST /api/payments/webhook`), replay window, idempotent `payment_events`, payment-gated acceptance   | Implemented & Tested                                                                                |
+| **M7**         | Grounded AI support (`POST /api/support/ask`) via `@google/genai` tool calls + ops delay classifier (`GET /api/support/ops/delays`)         | Implemented & Tested                                                                                |
+| **Eval Hooks** | Env-gated `POST /api/eval/actors`, `GET /api/riders/:id/offers`, `POST /api/payments/webhook`                                               | Implemented & Tested                                                                                |
+| **G1**         | Integration test suite for dispatch races, concurrent idempotency, 60s offline exclusion & timeout cascades                                 | 7/7 Passing (`6.06s`)                                                                               |
+| **G2**         | 100-rider moving GPS & 200–300 order load simulator (`scripts/simulate.ts`)                                                                 | Verified (`101.25 orders/sec` / `2.96s` poll, `105.04 orders/sec` SSE push, `12.69s` @ 5s delivery) |
+| **Bonus**      | Env-toggleable Redis rate limiting (`RATE_LIMIT_ENABLED`, per-actor JWT keying)                                                             | Implemented & Tested                                                                                |
 
 ---
 
@@ -42,6 +42,7 @@ High-throughput order dispatch and real-time rider tracking backend built with *
   - `POST /api/riders/:id/location`
   - `GET /api/riders/:id/location`
   - `GET /api/riders/:id/offers`
+  - `GET /api/riders/:id/offers/stream` _(additive SSE real-time push offers stream)_
   - `POST /api/riders/:id/offers/:offerId/accept`
 - **Realtime Tracking (SSE)**:
   - `GET /api/orders/:id/track` — Server-Sent Events stream (`Content-Type: text/event-stream`), emitting standard `data: <json>\n\n` frames (`snapshot`, `status`, `location` with `eta_seconds`) and `: heartbeat` keepalives.
@@ -68,6 +69,7 @@ High-throughput order dispatch and real-time rider tracking backend built with *
    - `SEED_DEMO_USERS=true` (`DEMO_USER_PASSWORD=TomatoDemo!2026`)
    - `GEMINI_API_KEY` & `GEMINI_MODEL=gemini-3.5-flash-lite` (`LLM_TIMEOUT_MS=8000`)
    - `ENABLE_EMBEDDED_WORKER=false` & `AUTO_MIGRATE=false` _(set both to `true` for single-container deployments such as Render)_
+   - `PG_POOL_MAX=35`, `DISPATCH_CONCURRENCY=64`, `DISPATCH_SWEEP_MS=5000` _(Postgres pool, worker parallelism, and recovery sweep interval)_
 
 2. **Install dependencies & start PostgreSQL + Redis**:
 
@@ -89,6 +91,8 @@ High-throughput order dispatch and real-time rider tracking backend built with *
 
    # Terminal 2 (BullMQ Dispatch Worker)
    npm run dev:worker
+   # Or run multi-core HTTP + worker cluster in production:
+   npm run build && npm run start:cluster
    ```
    Or run the full stack in Docker Compose:
    ```bash
@@ -133,7 +137,7 @@ npm run typecheck
 npm run lint
 npm run build
 
-# Unit tests (9 files, 39 tests)
+# Unit tests (9 files, 43 tests)
 npm test
 
 # Integration race tests (7 tests; requires running Postgres + Redis)
@@ -141,7 +145,8 @@ npm run test:integration
 
 # Load simulator (default 200 orders, 100 moving riders; configurable)
 SIM_ORDERS=300 SIM_RIDERS=100 npm run sim
-SIM_ORDERS=300 SIM_RIDERS=100 SIM_DELIVERY_MS=5000 npm run sim
+SIM_ORDERS=300 SIM_RIDERS=100 SIM_USE_STREAM=true SIM_CONCURRENCY=50 npm run sim
+SIM_ORDERS=300 SIM_RIDERS=100 SIM_DELIVERY_MS=5000 SIM_USE_STREAM=true npm run sim
 ```
 
 ---

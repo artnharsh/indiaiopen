@@ -37,32 +37,49 @@ export function startDispatchWorker(deps: {
           deps.producer,
           job.data.orderId,
           job.data.retryCount ?? 0,
+          job.data.coords,
         );
         return;
       }
 
       if (job.data.type === 'offer-timeout') {
-        await handleOfferTimeout(deps.pool, deps.producer, {
-          offerId: job.data.offerId,
-          orderId: job.data.orderId,
-          riderId: job.data.riderId,
-        });
+        await handleOfferTimeout(
+          deps.pool,
+          deps.producer,
+          {
+            offerId: job.data.offerId,
+            orderId: job.data.orderId,
+            riderId: job.data.riderId,
+          },
+          deps.redis,
+        );
       }
     },
     {
       connection: parseRedisConnection(deps.env.REDIS_URL),
-      concurrency: 10,
+      concurrency: deps.env.DISPATCH_CONCURRENCY,
     },
   );
 
+  worker.on('failed', (job, err) => {
+    console.error(`Dispatch worker job ${job?.id ?? 'unknown'} failed:`, err);
+  });
+
+  let sweeping = false;
   const sweepInterval = setInterval(() => {
-    void pruneOfflineRiders(deps.redis, deps.env.RIDER_OFFLINE_SECONDS).catch((err) => {
-      console.error('Offline rider sweep failed:', err);
+    if (sweeping) return;
+    sweeping = true;
+    void Promise.all([
+      pruneOfflineRiders(deps.redis, deps.env.RIDER_OFFLINE_SECONDS).catch((err) => {
+        console.error('Offline rider sweep failed:', err);
+      }),
+      sweepUnassignedReadyOrders(deps.pool, deps.producer, deps.redis).catch((err) => {
+        console.error('Unassigned READY order sweep failed:', err);
+      }),
+    ]).finally(() => {
+      sweeping = false;
     });
-    void sweepUnassignedReadyOrders(deps.pool, deps.producer).catch((err) => {
-      console.error('Unassigned READY order sweep failed:', err);
-    });
-  }, 5_000);
+  }, deps.env.DISPATCH_SWEEP_MS);
   sweepInterval.unref();
 
   return {

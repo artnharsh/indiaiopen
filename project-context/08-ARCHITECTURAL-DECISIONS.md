@@ -59,3 +59,15 @@
 - **Decision**: Implement `POST /api/auth/register`, `POST /api/auth/login`, and `GET /api/auth/me` using Node's built-in `crypto.scryptSync` + `crypto.timingSafeEqual` and optional `SEED_DEMO_USERS` / `npm run seed` instead of adding `bcrypt` or `argon2` native dependencies.
 - **Alternatives Considered**: Native C++ `bcrypt` / `argon2` bindings; relying exclusively on `/api/eval/actors`.
 - **Reason**: Zero native build toolchain issues in `node:22-alpine` Docker builds, strong memory-hard password hashing, and first-class admin/customer/restaurant/rider login tokens without exposing test-only hooks in production.
+
+## ADR-011: Single-Round-Trip PL/pgSQL Hot Paths & Exact Post-Lock Capacity Verification
+
+- **Decision**: Move multi-step ACID hot paths (`fast_create_order_idempotent`, `fast_dispatch_offer`, `fast_accept_dispatch_offer`) into PL/pgSQL functions (`migrations/004`–`006`) and collapse `processPaymentWebhook` and `transitionOrderStatus` into single SQL CTEs, while re-checking live `dispatch_offers` counts _after_ acquiring `FOR UPDATE OF r SKIP LOCKED`.
+- **Alternatives Considered**: Multi-statement JS-orchestrated `BEGIN / COMMIT` transactions; relaxing ACID durability via Redis-only write-behind state.
+- **Reason**: Preserves 100% PostgreSQL durability, state-machine enforcement, and zero double assignment while eliminating dozens of sequential network round-trips per order lifecycle and fixing a `READ COMMITTED` `SKIP LOCKED` stale-pending-count race that previously triggered ~10% `409 RIDER_CAPACITY_EXCEEDED` retries under burst load.
+
+## ADR-012: Redis Lua GEO Filtering, Zero-DB Caching, Safe SSE Multiplexer & Multi-Core Cluster
+
+- **Decision**: Use a single Redis Lua script for `findNearbyOnlineRiders`, cache `rider:offers:{id}` + `rider:active_orders:{id}` alongside `rider:idle:{id}`, add an additive SSE offer stream (`GET /api/riders/:id/offers/stream`) using `TrackingHub` (`enableAutoPipelining: false, enableReadyCheck: false, lazyConnect: true` on subscriber sockets), and provide `src/cluster.ts` with automatic per-worker `PG_POOL_MAX` budgeting.
+- **Alternatives Considered**: Poll-only Postgres joins on `/offers` and every 5s GPS ping; single-core Node process.
+- **Reason**: Keeps Redis Pub/Sub subscribers safe under 100+ concurrent SSE connects (`ERR Can't execute 'info'` prevention), drops repeated polling/tracking DB reads to zero, removes polling delays for real-time rider clients while keeping `GET /api/riders/:id/offers` intact, and prevents Postgres connection exhaustion across clustered processes.

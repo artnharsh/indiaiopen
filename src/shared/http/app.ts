@@ -87,10 +87,14 @@ export async function buildApp(deps: AppDependencies): Promise<FastifyInstance> 
         request.url.startsWith('/api/eval') ||
         request.url.startsWith('/api/payments/webhook'),
       keyGenerator: (request) => {
+        if (request.actor) {
+          return `actor:${request.actor.id}`;
+        }
         const auth = request.headers.authorization;
         if (auth && auth.startsWith('Bearer ')) {
           try {
             const actor = verifyActorToken(auth.slice('Bearer '.length).trim(), deps.env);
+            request.actor = actor;
             return `actor:${actor.id}`;
           } catch {
             return `ip:${request.ip}`;
@@ -187,6 +191,7 @@ export async function buildApp(deps: AppDependencies): Promise<FastifyInstance> 
     prefix: '/api/eval',
     env: deps.env,
     pool: deps.pool,
+    redis: deps.redis,
   });
 
   await app.register(ordersRoutes, {

@@ -100,6 +100,45 @@ describe('Live Tracking & Dynamic ETA (M5)', () => {
     expect(pipeline.exec).toHaveBeenCalledOnce();
   });
 
+  it('skips PostgreSQL lookup when rider active orders are cached in Redis', async () => {
+    const orderId = '11111111-1111-4111-8111-111111111111';
+    const riderId = '22222222-2222-4222-8222-222222222222';
+    const pool = { query: vi.fn() } as unknown as Pool;
+    const pipeline = {
+      publish: vi.fn().mockReturnThis(),
+      exec: vi.fn().mockResolvedValue([]),
+    };
+    const redis = {
+      mget: vi.fn().mockResolvedValue([
+        null,
+        JSON.stringify([
+          {
+            id: orderId,
+            status: 'PICKED_UP',
+            delivery_lat: 12.99,
+            delivery_lng: 77.61,
+            rest_lat: 12.97,
+            rest_lng: 77.59,
+          },
+        ]),
+      ]),
+      pipeline: vi.fn().mockReturnValue(pipeline),
+    } as unknown as Redis;
+
+    await publishTrackingForRiderMovement(pool, redis, {
+      riderId,
+      lat: 12.98,
+      lng: 77.6,
+      updatedAtMs: 1_700_000_000_000,
+    });
+
+    expect(pool.query).not.toHaveBeenCalled();
+    expect(pipeline.publish).toHaveBeenCalledWith(
+      orderTrackChannel(orderId),
+      expect.stringContaining('"type":"location"'),
+    );
+  });
+
   it('skips PostgreSQL lookup when rider is cached idle in Redis', async () => {
     const pool = { query: vi.fn() } as unknown as Pool;
     const redis = {

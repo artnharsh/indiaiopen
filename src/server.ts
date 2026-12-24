@@ -10,9 +10,11 @@ import {
   type DispatchWorkerRuntime,
 } from './modules/dispatch/dispatch.worker.js';
 import {
+  invalidateRiderTrackingCache,
   publishOrderTrackingUpdate,
   publishTrackingForRiderMovement,
 } from './modules/tracking/tracking.service.js';
+import { removeRiderCachedOffers } from './modules/dispatch/dispatch.service.js';
 
 async function main(): Promise<void> {
   const env = loadEnv();
@@ -20,7 +22,7 @@ async function main(): Promise<void> {
     await runDatabaseMigrations(env.DATABASE_URL);
   }
 
-  const pool = createDbPool(env.DATABASE_URL);
+  const pool = createDbPool(env.DATABASE_URL, env.PG_POOL_MAX);
   if (env.SEED_DEMO_USERS) {
     await seedDemoUsers(pool, env);
   }
@@ -37,22 +39,34 @@ async function main(): Promise<void> {
     pool,
     redis,
     orderHooks: {
-      onOrderReady: async (orderId) => {
-        await dispatchQueue.enqueueDispatchOrder(orderId);
+      onOrderReady: async (orderId, coords) => {
+        await dispatchQueue.enqueueDispatchOrder(orderId, 0, 0, coords);
       },
-      onOrderStatusChanged: async (order) => {
-        await publishOrderTrackingUpdate(
+      onOrderStatusChanged: (order, cancelledOffers) => {
+        void invalidateRiderTrackingCache(redis, order.rider_id);
+        if (cancelledOffers && cancelledOffers.length > 0) {
+          void removeRiderCachedOffers(redis, cancelledOffers);
+        }
+        void publishOrderTrackingUpdate(
           pool,
           redis,
           order.id,
           env.RIDER_OFFLINE_SECONDS,
           'status',
-        );
+        ).catch((err) => {
+          console.error('Failed to publish tracking status change:', err);
+        });
+        return Promise.resolve();
       },
     },
     riderLocationHooks: {
-      onRiderLocationUpdated: async (event) => {
-        await publishTrackingForRiderMovement(pool, redis, event);
+      onRiderLocationUpdated: (event) => {
+        setImmediate(() => {
+          void publishTrackingForRiderMovement(pool, redis, event).catch((err) => {
+            console.error('Failed to publish tracking movement:', err);
+          });
+        });
+        return Promise.resolve();
       },
     },
   });

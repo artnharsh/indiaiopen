@@ -1,8 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import type { Pool } from 'pg';
+import type { Redis } from 'ioredis';
 import type { Env } from '../../config/env.js';
 import { withTransaction } from '../../shared/db/pool.js';
 import { signActorToken } from '../../shared/auth/jwt.js';
+import { riderIdleKey } from '../riders/riders.location.js';
 
 export interface CreateEvalActorsInput {
   riders: number;
@@ -25,6 +27,7 @@ export async function seedEvalActors(
   pool: Pool,
   env: Env,
   input: CreateEvalActorsInput,
+  redis?: Redis,
 ): Promise<EvalActorsResult> {
   const riderIds = Array.from({ length: input.riders }, () => randomUUID());
   const restaurantIds = Array.from({ length: input.restaurants }, () => randomUUID());
@@ -68,6 +71,14 @@ export async function seedEvalActors(
       );
     }
   });
+
+  if (redis && riderIds.length > 0 && typeof redis.pipeline === 'function') {
+    const pipeline = redis.pipeline();
+    for (const id of riderIds) {
+      pipeline.set(riderIdleKey(id), '1', 'EX', 60);
+    }
+    await pipeline.exec().catch(() => {});
+  }
 
   return {
     riders: riderIds.map((id) => ({

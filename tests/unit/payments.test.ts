@@ -97,35 +97,46 @@ describe('POST /api/payments/webhook', () => {
     let order = makeOrder();
     const seenEvents = new Set<string>();
 
-    const mockClient = {
+    const pool = {
       query: vi.fn(async (sql: string, params?: unknown[]) => {
-        if (sql.includes('FROM orders WHERE id = $1 FOR UPDATE')) {
-          return { rows: [order], rowCount: 1 };
+        if (!sql.includes('INSERT INTO payment_events')) {
+          return { rows: [], rowCount: 0 };
         }
-        if (sql.includes('INSERT INTO payment_events')) {
-          const evtId = String(params?.[0]);
-          if (seenEvents.has(evtId)) {
-            return { rows: [], rowCount: 0 };
-          }
-          seenEvents.add(evtId);
-          return { rows: [{ event_id: evtId }], rowCount: 1 };
+        const type = String(params?.[1]);
+        const amount = Number(params?.[2]);
+        const eventId = String(params?.[3]);
+
+        if (type === 'payment.succeeded' && Math.abs(amount - order.total) > 0.01) {
+          return {
+            rows: [{ before_row: order, after_row: null, inserted_event: false }],
+            rowCount: 1,
+          };
         }
-        if (sql.includes('UPDATE orders')) {
+        if (seenEvents.has(eventId)) {
+          return {
+            rows: [{ before_row: order, after_row: null, inserted_event: false }],
+            rowCount: 1,
+          };
+        }
+        seenEvents.add(eventId);
+        const before = { ...order };
+        if (type === 'payment.succeeded') {
           order = {
             ...order,
             payment_status: 'SUCCEEDED',
-            status: params?.[0] as OrderRecord['status'],
+            status: order.status === 'PLACED' ? 'ACCEPTED' : order.status,
           };
-          return { rows: [order], rowCount: 1 };
+          return {
+            rows: [{ before_row: before, after_row: order, inserted_event: true }],
+            rowCount: 1,
+          };
         }
-        return { rows: [], rowCount: 0 };
+        return {
+          rows: [{ before_row: before, after_row: null, inserted_event: true }],
+          rowCount: 1,
+        };
       }),
-      release: vi.fn(),
-    };
-
-    const pool = {
-      query: vi.fn(),
-      connect: vi.fn().mockResolvedValue(mockClient),
+      connect: vi.fn(),
     } as unknown as Pool;
     const redis = { ping: vi.fn() } as unknown as Redis;
     const app = await buildApp({ env: testEnv, pool, redis });

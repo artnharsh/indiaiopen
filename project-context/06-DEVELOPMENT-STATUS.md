@@ -2,7 +2,7 @@
 
 ## Current Milestone
 
-**Post-Commit-12 Hardening Complete — P0 + P1 + Auth Login Verified**
+**Peak Performance & Reliability Hardening Complete — `100+ orders/sec` Verified**
 
 ## Completed Functionality
 
@@ -19,9 +19,12 @@
   - Env-toggleable Redis rate limiting (`RATE_LIMIT_ENABLED`, per-actor JWT keying)
   - Public `GET /` landing info & `GET /health`
 - **Testing & Benchmarks (`G1`, `G2`)**:
-  - `tests/unit/*`: 9 test files, 39/39 unit tests passing
-  - `tests/integration/dispatch-races.integration.test.ts`: 7/7 real PostgreSQL/Redis/BullMQ concurrency tests passing
-  - `scripts/simulate.ts`: Verified `300` orders across `100` moving riders in `4.53s` (`18.45s` under 5s full-capacity delivery saturation, `0` double assignments, `0` capacity violations, `0` rate-limit rejections)
+  - `tests/unit/*`: 9 test files, 43/43 unit tests passing
+  - `tests/integration/dispatch-races.integration.test.ts`: 7/7 real PostgreSQL/Redis/BullMQ concurrency tests passing in `6.06s`
+  - `scripts/simulate.ts`: Verified `300` orders across `100` moving riders in **`2,963 ms` (`101.25 orders/sec`, `742.8 httpReq/sec`)** with polling (`offerAccept` `p95: 94.7 ms`, `0` wasted retries), **`2,856 ms` (`105.04 orders/sec`)** in SSE push mode, and **`12,690 ms` (`23.64 orders/sec`)** under `5s` saturated deliveries (`0` double assignments, `0` capacity violations, `0` rate-limit rejections)
+- **Peak Performance & Cluster Optimization (`003`–`006` Migrations)**:
+  - Collapsed multi-step order creation, webhook processing, status transitions, dispatch matching, and offer acceptance into single-RTT Postgres PL/pgSQL procedures (`migrations/004–006`) and CTEs + targeted partial indexes (`migrations/003_perf_indexes.sql`), fixing a subtle `READ COMMITTED` `SKIP LOCKED` stale-pending-count over-offer race via post-lock re-verification (`006_exact_capacity_offer.sql`).
+  - Added single-RTT Redis Lua geo-online filter, Redis active-offer & active-order caches (`0`-PG GPS pings for both idle & active riders, `0`-PG synced offer polling), bounded verified-JWT cache + request-actor reuse, Redis auto-pipelining with safe lazy `enableReadyCheck: false` subscriber initialization in `createTrackingHub`, non-blocking tracking hooks, additive `GET /api/riders/:id/offers/stream` SSE push endpoint, and multi-core `src/cluster.ts` (`npm run start:cluster`) with per-worker Postgres pool budgeting.
 - **P0 + P1 + Auth Hardening**:
   - Added `/api/auth/register`, `/api/auth/login`, `/api/auth/me` (`migrations/002_auth_credentials.sql`, `scryptSync`), plus `scripts/seed.ts` / `SEED_DEMO_USERS=true` demo accounts (`admin@tomato.local`, `customer@tomato.local`, `restaurant@tomato.local`, `rider@tomato.local`).
   - Removed the 50-rider Redis `GEOSEARCH` cutoff (`limit: 2000`), upgraded the 5s sweeper to expire overdue `PENDING` offers before re-queuing `READY` orders, wrapped `onOrderReady` enqueue calls in `try/catch` fail-safe, and validated `expires_at <= NOW()` in PostgreSQL directly.
@@ -37,12 +40,12 @@
 ## Session Handover
 
 1. **What was accomplished**:
-   - Completed all **P0 + P1 + Auth Login** reliability, security, and scaling fixes plus earlier post-review dispatch/SSE hardening (`39/39` unit tests, `7/7` integration tests, and realistic `5s`-delivery `300`-order / `100`-rider load benchmarks passing).
+   - Completed full P0 + P1 + Auth Login hardening AND contract-safe **Peak Performance Optimization** (`43/43` unit tests, `7/7` real integration race tests in `6.06s`, `101.25 orders/sec` polling & `105.04 orders/sec` SSE push across 300 orders / 100 riders, and `12.69s` under 5s delivery saturation).
 2. **What changed**:
-   - Added Auth Login & demo seeding (`migrations/002_auth_credentials.sql`, `src/shared/auth/password.ts`, `src/modules/auth/*`, `scripts/seed.ts`), P0 dispatch/payment/state fixes (`src/modules/dispatch/*`, `src/modules/riders/riders.location.ts`, `src/modules/payments/payments.service.ts`, `src/modules/orders/*`), P1 `TrackingHub` SSE multiplexer + `rider:idle` cache + Gemini 8s timeout/guard (`src/modules/tracking/*`, `src/modules/support/support.service.ts`), advisory-locked `AUTO_MIGRATE` (`src/shared/db/migrate.ts`, `src/worker.ts`), expanded integration/simulator suites, `README.md`, and `project-context/*`.
+   - Migrations `002_auth_credentials.sql` through `006_exact_capacity_offer.sql`, single-RTT hot paths (`orders.service.ts`, `payments.service.ts`, `dispatch.service.ts`), Redis Lua geo (`riders.location.ts`), Redis offer/tracking caches & safe `TrackingHub` ready-check fix (`tracking.service.ts`), JWT verification cache (`jwt.ts`, `app.ts`), eval idle pre-seeding (`eval.service.ts`), additive `/api/riders/:id/offers/stream` (`riders.routes.ts`), `src/cluster.ts` (`start:cluster`), expanded simulator & unit/integration tests, and synced `README.md` + `project-context/`.
 3. **Current implementation state**:
-   - All mandatory (`M1`–`M7`), good-to-have (`G1`–`G2`), bonus rate limiting, and audit reliability fixes are implemented, formatted cleanly with Prettier, typechecked across `src/` + `tests/` + `scripts/`, linted, built, and verified against live PostgreSQL and Redis.
+   - Feature-complete, Prettier-formatted, typechecked, linted, built, verified end-to-end with local Postgres (`max_connections=300` in Compose, safe `PG_POOL_MAX=35` default) & Redis, and demo accounts seeded (`admin@tomato.local`, `customer@tomato.local`, `restaurant@tomato.local`, `rider@tomato.local`).
 4. **Known blockers**:
-   - None in codebase. Live cloud deployment (e.g., Render) and public GitHub repository check remain for submission.
+   - None in codebase. Live deployment and public GitHub push remain for submission.
 5. **What should happen next**:
-   - Stage and commit this hardening checkpoint, push to `origin/main`, deploy live with `ENABLE_EVAL_HOOKS=true`, `PAYMENT_WEBHOOK_SECRET=whsec_aiopen_r2_test`, `ENABLE_EMBEDDED_WORKER=true`, `AUTO_MIGRATE=true`, `RATE_LIMIT_MAX=3000`, and verify `/`, `/health`, `/docs`, and `POST /api/auth/login` in an incognito browser window.
+   - Commit the checkpoint, push to `origin/main`, deploy live with required env flags, and verify `/`, `/health`, `/docs`, and `POST /api/auth/login` in an incognito window.

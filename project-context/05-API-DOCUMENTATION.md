@@ -41,6 +41,8 @@
   - Ingests `{lat, lng}` pings (5s cadence) into Redis GEO + `last_seen`.
 - **GET `/api/riders/:id/offers`** _(Role: `rider` matching `:id` or `admin`)_
   - Response: `{"offers": [{"offer_id", "order_id"}]}`
+- **GET `/api/riders/:id/offers/stream`** _(Additive SSE — Role: `rider` matching `:id` or `admin`, Bearer or `?token=`)_
+  - Pushes initial active offers snapshot plus live `offer` events in real time without polling delay.
 - **POST `/api/riders/:id/offers/:offerId/accept`** _(Role: `rider` matching `:id`)_
   - Atomically claims offer and order within capacity; rejects expired or already-claimed offers.
 

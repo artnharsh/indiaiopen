@@ -5,8 +5,57 @@ import { withTransaction } from '../../shared/db/pool.js';
 import { AppError } from '../../shared/errors/app-error.js';
 import { mapOrderRow, recordOrderEvent, type OrderServiceHooks } from '../orders/orders.service.js';
 import type { OrderRecord } from '../orders/orders.state-machine.js';
-import { findNearbyOnlineRiders, riderIdleKey } from '../riders/riders.location.js';
+import { findNearbyOnlineRiders } from '../riders/riders.location.js';
+import { invalidateRiderTrackingCache } from '../tracking/tracking.service.js';
 import type { DispatchProducer } from './dispatch.queue.js';
+
+export function riderOffersKey(riderId: string): string {
+  return `rider:offers:${riderId}`;
+}
+
+export function riderOffersSyncedKey(riderId: string): string {
+  return `rider:offers_synced:${riderId}`;
+}
+
+export function riderOffersStreamChannel(riderId: string): string {
+  return `rider:offers:stream:${riderId}`;
+}
+
+export async function removeRiderCachedOffers(
+  redis: Redis | undefined,
+  items: Array<{ offer_id: string; rider_id: string }>,
+): Promise<void> {
+  if (!redis || items.length === 0 || typeof redis.pipeline !== 'function') {
+    return;
+  }
+  const pipeline = redis.pipeline();
+  for (const item of items) {
+    pipeline.hdel(riderOffersKey(item.rider_id), item.offer_id);
+  }
+  await pipeline.exec().catch(() => {});
+}
+
+async function cacheNewRiderOffer(
+  redis: Redis,
+  riderId: string,
+  offerId: string,
+  orderId: string,
+  expiresAtMs: number,
+  ttlSeconds: number,
+): Promise<void> {
+  if (typeof redis.pipeline !== 'function') {
+    return;
+  }
+  const key = riderOffersKey(riderId);
+  const pipeline = redis.pipeline();
+  pipeline.hset(key, offerId, `${orderId}|${expiresAtMs}`);
+  pipeline.expire(key, ttlSeconds + 30);
+  pipeline.publish(
+    riderOffersStreamChannel(riderId),
+    JSON.stringify({ type: 'offer', offer_id: offerId, order_id: orderId }),
+  );
+  await pipeline.exec().catch(() => {});
+}
 
 export interface RiderOfferItem {
   offer_id: string;
@@ -34,29 +83,37 @@ export async function dispatchOrderToNearestRider(
   producer: DispatchProducer,
   orderId: string,
   retryCount = 0,
+  restaurantCoords?: { lat: number; lng: number },
 ): Promise<DispatchAttemptResult> {
-  const orderLocationRes = await pool.query<{
-    id: string;
-    status: string;
-    rider_id: string | null;
-    lat: number;
-    lng: number;
-  }>(
-    `SELECT o.id, o.status, o.rider_id, r.lat, r.lng
-     FROM orders o
-     JOIN restaurants r ON r.id = o.restaurant_id
-     WHERE o.id = $1`,
-    [orderId],
-  );
+  let lat = restaurantCoords?.lat;
+  let lng = restaurantCoords?.lng;
 
-  const orderInfo = orderLocationRes.rows[0];
-  if (!orderInfo || orderInfo.status !== 'READY' || orderInfo.rider_id !== null) {
-    return { outcome: 'SKIPPED' };
+  if (lat === undefined || lng === undefined) {
+    const orderLocationRes = await pool.query<{
+      id: string;
+      status: string;
+      rider_id: string | null;
+      lat: number;
+      lng: number;
+    }>(
+      `SELECT o.id, o.status, o.rider_id, r.lat, r.lng
+       FROM orders o
+       JOIN restaurants r ON r.id = o.restaurant_id
+       WHERE o.id = $1`,
+      [orderId],
+    );
+
+    const orderInfo = orderLocationRes.rows[0];
+    if (!orderInfo || orderInfo.status !== 'READY' || orderInfo.rider_id !== null) {
+      return { outcome: 'SKIPPED' };
+    }
+    lat = orderInfo.lat;
+    lng = orderInfo.lng;
   }
 
   const nearbyRiders = await findNearbyOnlineRiders(redis, {
-    lat: orderInfo.lat,
-    lng: orderInfo.lng,
+    lat,
+    lng,
     radiusKm: env.DISPATCH_RADIUS_KM,
     offlineSeconds: env.RIDER_OFFLINE_SECONDS,
     limit: 2000,
@@ -68,110 +125,58 @@ export async function dispatchOrderToNearestRider(
   }
 
   const candidateIds = nearbyRiders.map((r) => r.riderId);
+  const candidateDistances = nearbyRiders.map((r) => r.distanceKm);
 
-  const createdOffer = await withTransaction(pool, async (client) => {
-    const lockedOrderRes = await client.query<{ status: string; rider_id: string | null }>(
-      `SELECT status, rider_id FROM orders WHERE id = $1 FOR UPDATE`,
-      [orderId],
-    );
-    const lockedOrder = lockedOrderRes.rows[0];
-    if (!lockedOrder || lockedOrder.status !== 'READY' || lockedOrder.rider_id !== null) {
-      return { status: 'SKIPPED' as const };
-    }
+  const createdOfferRes = await pool.query<{
+    outcome: 'OFFERED' | 'SKIPPED' | 'NO_RIDER_AVAILABLE';
+    offer_id: string | null;
+    rider_id: string | null;
+    expires_at_ms: string | number | null;
+  }>(
+    `SELECT outcome, offer_id, rider_id, expires_at_ms
+     FROM fast_dispatch_offer($1::uuid, $2::uuid[], $3::double precision[], $4::int)`,
+    [orderId, candidateIds, candidateDistances, env.OFFER_TIMEOUT_SECONDS],
+  );
 
-    const existingPendingRes = await client.query<{ id: string }>(
-      `SELECT id FROM dispatch_offers
-       WHERE order_id = $1 AND status = 'PENDING' AND expires_at > NOW()
-       LIMIT 1`,
-      [orderId],
-    );
-    if (existingPendingRes.rowCount && existingPendingRes.rowCount > 0) {
-      return { status: 'SKIPPED' as const };
-    }
-
-    const priorOffersRes = await client.query<{ rider_id: string }>(
-      `SELECT rider_id FROM dispatch_offers WHERE order_id = $1`,
-      [orderId],
-    );
-    const triedRiderIds = priorOffersRes.rows.map((r) => r.rider_id);
-    const nextAttemptNumber = priorOffersRes.rows.length + 1;
-
-    const selectedRes = await client.query<{ id: string }>(
-      `SELECT r.id
-       FROM UNNEST($1::uuid[]) WITH ORDINALITY AS cand(id, dist_rank)
-       JOIN riders r ON r.id = cand.id
-       LEFT JOIN (
-         SELECT rider_id, COUNT(*)::int AS cnt
-         FROM dispatch_offers
-         WHERE status = 'PENDING' AND expires_at > NOW()
-         GROUP BY rider_id
-       ) p ON p.rider_id = r.id
-       WHERE r.active_orders < r.capacity
-         AND (r.active_orders + COALESCE(p.cnt, 0)) < r.capacity
-       ORDER BY
-         (r.id = ANY($2::uuid[])) ASC,
-         cand.dist_rank ASC
-       LIMIT 1
-       FOR UPDATE OF r SKIP LOCKED`,
-      [candidateIds, triedRiderIds],
-    );
-
-    const selectedRiderId = selectedRes.rows[0]?.id;
-    const selected = selectedRiderId
-      ? nearbyRiders.find((r) => r.riderId === selectedRiderId)
-      : undefined;
-
-    if (!selected) {
-      return { status: 'NO_RIDER_AVAILABLE' as const };
-    }
-
-    const offerRes = await client.query<{ id: string }>(
-      `INSERT INTO dispatch_offers (order_id, rider_id, status, attempt_number, expires_at)
-       VALUES ($1, $2, 'PENDING', $3, NOW() + make_interval(secs => $4))
-       ON CONFLICT (order_id, rider_id) WHERE status = 'PENDING' DO NOTHING
-       RETURNING id`,
-      [orderId, selected.riderId, nextAttemptNumber, env.OFFER_TIMEOUT_SECONDS],
-    );
-
-    const offerId = offerRes.rows[0]?.id;
-    if (!offerId) {
-      return { status: 'NO_RIDER_AVAILABLE' as const };
-    }
-
-    await recordOrderEvent(client, orderId, 'DISPATCH_OFFERED', {
-      offer_id: offerId,
-      rider_id: selected.riderId,
-      attempt_number: nextAttemptNumber,
-      distance_km: selected.distanceKm,
-    });
-
-    return {
-      status: 'OFFERED' as const,
-      offerId,
-      riderId: selected.riderId,
-    };
-  });
-
-  if (createdOffer.status === 'SKIPPED') {
+  const createdOffer = createdOfferRes.rows[0];
+  if (!createdOffer || createdOffer.outcome === 'SKIPPED') {
     return { outcome: 'SKIPPED' };
   }
 
-  if (createdOffer.status === 'NO_RIDER_AVAILABLE') {
+  if (
+    createdOffer.outcome === 'NO_RIDER_AVAILABLE' ||
+    !createdOffer.offer_id ||
+    !createdOffer.rider_id
+  ) {
     await recordNoRiderAndRetry(pool, producer, orderId, retryCount, 'NO_ELIGIBLE_RIDER_CAPACITY');
     return { outcome: 'NO_RIDER_AVAILABLE' };
   }
 
-  await producer.enqueueOfferTimeout(
-    createdOffer.offerId,
-    orderId,
-    createdOffer.riderId,
-    env.OFFER_TIMEOUT_SECONDS * 1000,
-  );
+  const expiresAtMs = createdOffer.expires_at_ms
+    ? Number(createdOffer.expires_at_ms)
+    : Date.now() + env.OFFER_TIMEOUT_SECONDS * 1000;
+
+  await Promise.all([
+    cacheNewRiderOffer(
+      redis,
+      createdOffer.rider_id,
+      createdOffer.offer_id,
+      orderId,
+      expiresAtMs,
+      env.OFFER_TIMEOUT_SECONDS,
+    ),
+    producer.enqueueOfferTimeout(
+      createdOffer.offer_id,
+      orderId,
+      createdOffer.rider_id,
+      env.OFFER_TIMEOUT_SECONDS * 1000,
+    ),
+  ]);
 
   return {
     outcome: 'OFFERED',
-    offerId: createdOffer.offerId,
-    riderId: createdOffer.riderId,
+    offerId: createdOffer.offer_id,
+    riderId: createdOffer.rider_id,
   };
 }
 
@@ -199,8 +204,9 @@ async function recordNoRiderAndRetry(
 export async function sweepUnassignedReadyOrders(
   pool: Pool,
   producer: DispatchProducer,
+  redis?: Redis,
 ): Promise<number> {
-  await withTransaction(pool, async (client) => {
+  const expiredRows = await withTransaction(pool, async (client) => {
     const expiredOffers = await client.query<{
       id: string;
       order_id: string;
@@ -219,7 +225,15 @@ export async function sweepUnassignedReadyOrders(
         source: 'sweeper',
       });
     }
+    return expiredOffers.rows;
   });
+
+  if (redis && expiredRows.length > 0) {
+    await removeRiderCachedOffers(
+      redis,
+      expiredRows.map((e) => ({ offer_id: e.id, rider_id: e.rider_id })),
+    );
+  }
 
   const res = await pool.query<{ id: string }>(
     `SELECT o.id
@@ -247,6 +261,7 @@ export async function handleOfferTimeout(
   pool: Pool,
   producer: DispatchProducer,
   params: { offerId: string; orderId: string; riderId: string },
+  redis?: Redis,
 ): Promise<{ expired: boolean; reEnqueued: boolean }> {
   const result = await withTransaction(pool, async (client) => {
     const expiredRes = await client.query<{ id: string }>(
@@ -276,6 +291,10 @@ export async function handleOfferTimeout(
     return { expired: true, shouldReenqueue };
   });
 
+  if (result.expired && redis) {
+    await removeRiderCachedOffers(redis, [{ offer_id: params.offerId, rider_id: params.riderId }]);
+  }
+
   if (result.shouldReenqueue) {
     await producer.enqueueDispatchOrder(params.orderId, 0, 0);
   }
@@ -283,9 +302,42 @@ export async function handleOfferTimeout(
   return { expired: result.expired, reEnqueued: result.shouldReenqueue };
 }
 
-export async function getActiveRiderOffers(pool: Pool, riderId: string): Promise<RiderOfferItem[]> {
-  const res = await pool.query<RiderOfferItem>(
-    `SELECT doff.id AS offer_id, doff.order_id
+export async function getActiveRiderOffers(
+  pool: Pool,
+  riderId: string,
+  redis?: Redis,
+): Promise<RiderOfferItem[]> {
+  if (redis && typeof redis.get === 'function' && typeof redis.hgetall === 'function') {
+    const synced = await redis.get(riderOffersSyncedKey(riderId));
+    if (synced === '1') {
+      const entries = await redis.hgetall(riderOffersKey(riderId));
+      const now = Date.now();
+      const offers: RiderOfferItem[] = [];
+      const expiredIds: string[] = [];
+
+      for (const [offerId, packed] of Object.entries(entries)) {
+        const sep = packed.indexOf('|');
+        if (sep === -1) continue;
+        const orderId = packed.slice(0, sep);
+        const expiresAtMs = Number(packed.slice(sep + 1));
+        if (Number.isFinite(expiresAtMs) && expiresAtMs > now) {
+          offers.push({ offer_id: offerId, order_id: orderId });
+        } else {
+          expiredIds.push(offerId);
+        }
+      }
+
+      if (expiredIds.length > 0 && typeof redis.hdel === 'function') {
+        void redis.hdel(riderOffersKey(riderId), ...expiredIds).catch(() => {});
+      }
+      return offers;
+    }
+  }
+
+  const res = await pool.query<RiderOfferItem & { expires_at_ms?: string | number }>(
+    `SELECT doff.id AS offer_id,
+            doff.order_id,
+            FLOOR(EXTRACT(EPOCH FROM doff.expires_at) * 1000)::bigint AS expires_at_ms
      FROM dispatch_offers doff
      JOIN orders o ON o.id = doff.order_id
      WHERE doff.rider_id = $1
@@ -296,7 +348,22 @@ export async function getActiveRiderOffers(pool: Pool, riderId: string): Promise
      ORDER BY doff.created_at ASC`,
     [riderId],
   );
-  return res.rows;
+
+  if (redis && typeof redis.pipeline === 'function') {
+    const pipeline = redis.pipeline();
+    const key = riderOffersKey(riderId);
+    for (const row of res.rows) {
+      const exp = row.expires_at_ms ? Number(row.expires_at_ms) : Date.now() + 30_000;
+      pipeline.hset(key, row.offer_id, `${row.order_id}|${exp}`);
+    }
+    if (res.rows.length > 0) {
+      pipeline.expire(key, 60);
+    }
+    pipeline.set(riderOffersSyncedKey(riderId), '1', 'EX', 30);
+    await pipeline.exec().catch(() => {});
+  }
+
+  return res.rows.map((r) => ({ offer_id: r.offer_id, order_id: r.order_id }));
 }
 
 export async function acceptDispatchOffer(
@@ -306,140 +373,80 @@ export async function acceptDispatchOffer(
   hooks: OrderServiceHooks = {},
   redis?: Redis,
 ): Promise<AcceptOfferResult> {
-  const accepted = await withTransaction(pool, async (client) => {
-    const offerRes = await client.query<{
-      id: string;
-      order_id: string;
-      rider_id: string;
-      status: string;
-      expires_at: Date | string;
-      is_expired: boolean;
-    }>(
-      `SELECT id, order_id, rider_id, status, expires_at, (expires_at <= NOW()) AS is_expired
-       FROM dispatch_offers
-       WHERE id = $1 AND rider_id = $2
-       FOR UPDATE`,
-      [offerId, riderId],
-    );
-    const offer = offerRes.rows[0];
-    if (!offer) {
-      throw new AppError(404, 'OFFER_NOT_FOUND', 'Dispatch offer not found for rider');
+  const res = await pool.query<{
+    outcome:
+      | 'NOT_FOUND'
+      | 'EXPIRED'
+      | 'NOT_PENDING'
+      | 'RIDER_NOT_FOUND'
+      | 'CAPACITY_EXCEEDED'
+      | 'ALREADY_ASSIGNED'
+      | 'ACCEPTED';
+    offer_status: string | null;
+    order_json: Parameters<typeof mapOrderRow>[0] | null;
+    cancelled_offers: Array<{ offer_id: string; rider_id: string }> | null;
+  }>(
+    `SELECT outcome, offer_status, order_json, cancelled_offers
+     FROM fast_accept_dispatch_offer($1::uuid, $2::uuid)`,
+    [riderId, offerId],
+  );
+
+  const row = res.rows[0];
+  if (!row || row.outcome === 'NOT_FOUND') {
+    throw new AppError(404, 'OFFER_NOT_FOUND', 'Dispatch offer not found for rider');
+  }
+  if (row.outcome === 'EXPIRED') {
+    if (redis) {
+      await removeRiderCachedOffers(redis, [{ offer_id: offerId, rider_id: riderId }]);
     }
-
-    const isExpired =
-      typeof offer.is_expired === 'boolean'
-        ? offer.is_expired
-        : (offer.expires_at instanceof Date
-            ? offer.expires_at.getTime()
-            : new Date(offer.expires_at).getTime()) <= Date.now();
-
-    if (offer.status === 'EXPIRED' || (offer.status === 'PENDING' && isExpired)) {
-      if (offer.status === 'PENDING') {
-        await client.query(
-          `UPDATE dispatch_offers
-           SET status = 'EXPIRED', responded_at = NOW()
-           WHERE id = $1 AND status = 'PENDING'`,
-          [offerId],
-        );
-        await recordOrderEvent(client, offer.order_id, 'DISPATCH_OFFER_EXPIRED', {
-          offer_id: offerId,
-          rider_id: riderId,
-          source: 'late_accept',
-        });
-      }
-      return { outcome: 'EXPIRED' as const };
-    }
-
-    if (offer.status !== 'PENDING') {
-      throw new AppError(
-        409,
-        'OFFER_NOT_PENDING',
-        `Dispatch offer is no longer pending (status: ${offer.status})`,
-      );
-    }
-
-    const riderRes = await client.query<{ capacity: number; active_orders: number }>(
-      `SELECT capacity, active_orders FROM riders WHERE id = $1 FOR UPDATE`,
-      [riderId],
-    );
-    const rider = riderRes.rows[0];
-    if (!rider) {
-      throw new AppError(404, 'RIDER_NOT_FOUND', 'Rider not found');
-    }
-    if (rider.active_orders >= rider.capacity) {
-      throw new AppError(409, 'RIDER_CAPACITY_EXCEEDED', 'Rider is already at full capacity');
-    }
-
-    const orderUpdateRes = await client.query<Parameters<typeof mapOrderRow>[0]>(
-      `UPDATE orders
-       SET rider_id = $1, assigned_at = NOW(), updated_at = NOW()
-       WHERE id = $2 AND status = 'READY' AND rider_id IS NULL
-       RETURNING *`,
-      [riderId, offer.order_id],
-    );
-    const updatedOrderRow = orderUpdateRes.rows[0];
-    if (!updatedOrderRow) {
-      throw new AppError(
-        409,
-        'ORDER_ALREADY_ASSIGNED',
-        'Order is already assigned or no longer READY for pickup',
-      );
-    }
-
-    const riderIncRes = await client.query<{ active_orders: number }>(
-      `UPDATE riders
-       SET active_orders = active_orders + 1
-       WHERE id = $1 AND active_orders < capacity
-       RETURNING active_orders`,
-      [riderId],
-    );
-    if (!riderIncRes.rowCount) {
-      throw new AppError(409, 'RIDER_CAPACITY_EXCEEDED', 'Rider capacity exceeded');
-    }
-
-    await client.query(
-      `UPDATE dispatch_offers
-       SET status = 'ACCEPTED', responded_at = NOW()
-       WHERE id = $1 AND status = 'PENDING'`,
-      [offerId],
-    );
-
-    await client.query(
-      `UPDATE dispatch_offers
-       SET status = 'CANCELLED', responded_at = NOW()
-       WHERE order_id = $1 AND id <> $2 AND status = 'PENDING'`,
-      [offer.order_id, offerId],
-    );
-
-    const updatedOrder = mapOrderRow(updatedOrderRow);
-    await recordOrderEvent(client, updatedOrder.id, 'RIDER_ASSIGNED', {
-      offer_id: offerId,
-      rider_id: riderId,
-    });
-
-    return {
-      outcome: 'ACCEPTED' as const,
-      result: {
-        offer_id: offerId,
-        order_id: updatedOrder.id,
-        rider_id: riderId,
-        status: 'ACCEPTED' as const,
-        order: updatedOrder,
-      },
-    };
-  });
-
-  if (accepted.outcome === 'EXPIRED') {
     throw new AppError(409, 'OFFER_EXPIRED', 'Dispatch offer has expired');
   }
+  if (row.outcome === 'NOT_PENDING') {
+    if (redis) {
+      await removeRiderCachedOffers(redis, [{ offer_id: offerId, rider_id: riderId }]);
+    }
+    throw new AppError(
+      409,
+      'OFFER_NOT_PENDING',
+      `Dispatch offer is no longer pending (status: ${row.offer_status ?? 'UNKNOWN'})`,
+    );
+  }
+  if (row.outcome === 'RIDER_NOT_FOUND') {
+    throw new AppError(404, 'RIDER_NOT_FOUND', 'Rider not found');
+  }
+  if (row.outcome === 'CAPACITY_EXCEEDED') {
+    throw new AppError(409, 'RIDER_CAPACITY_EXCEEDED', 'Rider is already at full capacity');
+  }
+  if (row.outcome === 'ALREADY_ASSIGNED' || !row.order_json) {
+    if (redis) {
+      await removeRiderCachedOffers(redis, [{ offer_id: offerId, rider_id: riderId }]);
+    }
+    throw new AppError(
+      409,
+      'ORDER_ALREADY_ASSIGNED',
+      'Order is already assigned or no longer READY for pickup',
+    );
+  }
+
+  const updatedOrder = mapOrderRow(row.order_json);
 
   if (redis) {
-    await redis.del(riderIdleKey(riderId)).catch(() => {});
+    const toRemove = [{ offer_id: offerId, rider_id: riderId }, ...(row.cancelled_offers ?? [])];
+    await Promise.all([
+      removeRiderCachedOffers(redis, toRemove),
+      invalidateRiderTrackingCache(redis, riderId),
+    ]);
   }
 
   if (hooks.onOrderStatusChanged) {
-    await hooks.onOrderStatusChanged(accepted.result.order);
+    await hooks.onOrderStatusChanged(updatedOrder);
   }
 
-  return accepted.result;
+  return {
+    offer_id: offerId,
+    order_id: updatedOrder.id,
+    rider_id: riderId,
+    status: 'ACCEPTED',
+    order: updatedOrder,
+  };
 }

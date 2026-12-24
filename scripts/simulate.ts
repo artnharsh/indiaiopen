@@ -6,7 +6,9 @@ import { buildApp } from '../src/shared/http/app.js';
 import { computeWebhookSignature } from '../src/modules/payments/payments.signature.js';
 import { createDispatchQueue } from '../src/modules/dispatch/dispatch.queue.js';
 import { startDispatchWorker } from '../src/modules/dispatch/dispatch.worker.js';
+import { removeRiderCachedOffers } from '../src/modules/dispatch/dispatch.service.js';
 import {
+  invalidateRiderTrackingCache,
   publishOrderTrackingUpdate,
   publishTrackingForRiderMovement,
 } from '../src/modules/tracking/tracking.service.js';
@@ -21,6 +23,9 @@ interface SimConfig {
   riderCapacity: number;
   deliveryMs: number;
   timeoutMs: number;
+  concurrency: number;
+  pollMs: number;
+  useStream: boolean;
   cleanup: boolean;
 }
 
@@ -38,11 +43,14 @@ function percentile(sorted: number[], p: number): number {
 
 function summarizeLatencies(samples: number[]) {
   const sorted = [...samples].sort((a, b) => a - b);
+  const sum = sorted.reduce((acc, v) => acc + v, 0);
   return {
     count: sorted.length,
+    avg: sorted.length > 0 ? Number((sum / sorted.length).toFixed(1)) : 0,
     p50: percentile(sorted, 50),
     p95: percentile(sorted, 95),
     p99: percentile(sorted, 99),
+    max: sorted.length > 0 ? Number(sorted[sorted.length - 1]!.toFixed(1)) : 0,
   };
 }
 
@@ -61,20 +69,6 @@ async function runPool<T>(
   await Promise.all(workers);
 }
 
-async function httpJson<T>(
-  url: string,
-  init: RequestInit,
-  latencyBucket?: number[],
-): Promise<{ status: number; body: T }> {
-  const t0 = performance.now();
-  const res = await fetch(url, init);
-  const body = (await res.json()) as T;
-  if (latencyBucket) {
-    latencyBucket.push(performance.now() - t0);
-  }
-  return { status: res.status, body };
-}
-
 async function main(): Promise<void> {
   const env = loadEnv();
   const cfg: SimConfig = {
@@ -86,11 +80,14 @@ async function main(): Promise<void> {
     riderCapacity: Number(process.env.SIM_RIDER_CAPACITY ?? 2),
     deliveryMs: Number(process.env.SIM_DELIVERY_MS ?? 150),
     timeoutMs: Number(process.env.SIM_TIMEOUT_MS ?? 110_000),
+    concurrency: Number(process.env.SIM_CONCURRENCY ?? 25),
+    pollMs: Number(process.env.SIM_POLL_MS ?? 300),
+    useStream: process.env.SIM_USE_STREAM === 'true' || process.env.SIM_USE_STREAM === '1',
     cleanup: process.env.SIM_CLEANUP !== 'false',
   };
 
   const isRemote = Boolean(cfg.baseUrl);
-  const pool = isRemote ? null : createDbPool(env.DATABASE_URL);
+  const pool = isRemote ? null : createDbPool(env.DATABASE_URL, env.PG_POOL_MAX);
   const redis = isRemote ? null : createRedisClient(env.REDIS_URL);
 
   let embeddedApp: FastifyInstance | null = null;
@@ -102,26 +99,34 @@ async function main(): Promise<void> {
     producer = createDispatchQueue(env.REDIS_URL);
     workerRuntime = startDispatchWorker({ env, pool: pool!, redis: redis!, producer });
     embeddedApp = await buildApp({
-      env: { ...env, LOG_LEVEL: 'error' },
+      env: { ...env, LOG_LEVEL: 'silent' },
       pool: pool!,
       redis: redis!,
       orderHooks: {
-        onOrderReady: async (orderId) => {
-          await producer!.enqueueDispatchOrder(orderId);
+        onOrderReady: async (orderId, coords) => {
+          await producer!.enqueueDispatchOrder(orderId, 0, 0, coords);
         },
-        onOrderStatusChanged: async (order) => {
-          await publishOrderTrackingUpdate(
+        onOrderStatusChanged: (order, cancelledOffers) => {
+          void invalidateRiderTrackingCache(redis!, order.rider_id);
+          if (cancelledOffers && cancelledOffers.length > 0) {
+            void removeRiderCachedOffers(redis!, cancelledOffers);
+          }
+          void publishOrderTrackingUpdate(
             pool!,
             redis!,
             order.id,
             env.RIDER_OFFLINE_SECONDS,
             'status',
-          );
+          ).catch(() => {});
+          return Promise.resolve();
         },
       },
       riderLocationHooks: {
-        onRiderLocationUpdated: async (event) => {
-          await publishTrackingForRiderMovement(pool!, redis!, event);
+        onRiderLocationUpdated: (event) => {
+          setImmediate(() => {
+            void publishTrackingForRiderMovement(pool!, redis!, event).catch(() => {});
+          });
+          return Promise.resolve();
         },
       },
     });
@@ -129,6 +134,7 @@ async function main(): Promise<void> {
   }
 
   const startedAt = Date.now();
+  let totalHttpRequests = 0;
   let locationPingsSent = 0;
   let offersAccepted = 0;
   let ordersDelivered = 0;
@@ -136,13 +142,34 @@ async function main(): Promise<void> {
   let running = true;
 
   const orderCreateLatencies: number[] = [];
+  const paymentWebhookLatencies: number[] = [];
+  const orderReadyLatencies: number[] = [];
   const locationPingLatencies: number[] = [];
+  const offersPollLatencies: number[] = [];
   const offerAcceptLatencies: number[] = [];
+  const orderPickupLatencies: number[] = [];
+  const orderDeliverLatencies: number[] = [];
   const createdOrderRefs: Array<{ id: string; token: string }> = [];
+  const streamControllers: AbortController[] = [];
+
+  async function httpJson<T>(
+    url: string,
+    init: RequestInit,
+    latencyBucket?: number[],
+  ): Promise<{ status: number; body: T }> {
+    totalHttpRequests++;
+    const t0 = performance.now();
+    const res = await fetch(url, init);
+    const body = (await res.json()) as T;
+    if (latencyBucket) {
+      latencyBucket.push(performance.now() - t0);
+    }
+    return { status: res.status, body };
+  }
 
   try {
     console.log(
-      `Starting Tomato Live simulator: ${cfg.orders} orders, ${cfg.riders} moving riders (capacity=${cfg.riderCapacity}, deliveryMs=${cfg.deliveryMs}) against ${baseUrl}`,
+      `Starting Tomato Live simulator: ${cfg.orders} orders, ${cfg.riders} moving riders (capacity=${cfg.riderCapacity}, deliveryMs=${cfg.deliveryMs}, concurrency=${cfg.concurrency}, mode=${cfg.useStream ? 'sse-stream' : `poll-${cfg.pollMs}ms`}) against ${baseUrl}`,
     );
 
     const actorsRes = await httpJson<{
@@ -190,83 +217,165 @@ async function main(): Promise<void> {
       if (res.status === 200) locationPingsSent++;
     };
 
-    await runPool(riders, 25, async (_, i) => sendRiderLocation(i));
+    await runPool(riders, cfg.concurrency, async (_, i) => sendRiderLocation(i));
 
     const locationInterval = setInterval(() => {
       if (!running) return;
-      void runPool(riders, 25, async (_, i) => sendRiderLocation(i));
+      void runPool(riders, cfg.concurrency, async (_, i) => sendRiderLocation(i));
     }, 5000);
     locationInterval.unref();
 
     const inFlightFulfillments = new Set<Promise<void>>();
+    const seenOfferIds = new Set<string>();
+
     const fulfillOrder = async (rider: Actor, orderId: string) => {
-      const pickup = await httpJson(`${baseUrl}/api/orders/${orderId}/status`, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          authorization: `Bearer ${rider.token}`,
+      const pickup = await httpJson(
+        `${baseUrl}/api/orders/${orderId}/status`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            authorization: `Bearer ${rider.token}`,
+          },
+          body: JSON.stringify({ status: 'PICKED_UP' }),
         },
-        body: JSON.stringify({ status: 'PICKED_UP' }),
-      });
+        orderPickupLatencies,
+      );
       if (pickup.status === 429) rateLimitHits++;
 
       if (cfg.deliveryMs > 0) {
         await new Promise((r) => setTimeout(r, cfg.deliveryMs));
       }
 
-      const deliver = await httpJson(`${baseUrl}/api/orders/${orderId}/status`, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          authorization: `Bearer ${rider.token}`,
+      const deliver = await httpJson(
+        `${baseUrl}/api/orders/${orderId}/status`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            authorization: `Bearer ${rider.token}`,
+          },
+          body: JSON.stringify({ status: 'DELIVERED' }),
         },
-        body: JSON.stringify({ status: 'DELIVERED' }),
-      });
+        orderDeliverLatencies,
+      );
       if (deliver.status === 429) rateLimitHits++;
       if (deliver.status === 200) ordersDelivered++;
     };
 
-    const riderWorkerLoop = (async () => {
-      while (running && ordersDelivered < cfg.orders) {
-        await runPool(riders, 25, async (rider) => {
-          if (!running || ordersDelivered >= cfg.orders) return;
-          const offersRes = await httpJson<{
-            offers: Array<{ offer_id: string; order_id: string }>;
-          }>(`${baseUrl}/api/riders/${rider.id}/offers`, {
-            headers: { authorization: `Bearer ${rider.token}` },
-          });
-          if (offersRes.status === 429) {
-            rateLimitHits++;
-            return;
-          }
-          for (const offer of offersRes.body.offers ?? []) {
-            const acceptRes = await httpJson<{ status?: string }>(
-              `${baseUrl}/api/riders/${rider.id}/offers/${offer.offer_id}/accept`,
-              {
-                method: 'POST',
-                headers: { authorization: `Bearer ${rider.token}` },
-              },
-              offerAcceptLatencies,
-            );
-            if (acceptRes.status === 429) {
-              rateLimitHits++;
-              continue;
-            }
-            if (acceptRes.status === 200) {
-              offersAccepted++;
-              const task = fulfillOrder(rider, offer.order_id).finally(() => {
-                inFlightFulfillments.delete(task);
-              });
-              inFlightFulfillments.add(task);
-            }
-          }
+    const acceptOfferAndFulfill = async (
+      rider: Actor,
+      offer: { offer_id: string; order_id: string },
+    ) => {
+      if (seenOfferIds.has(offer.offer_id)) return;
+      seenOfferIds.add(offer.offer_id);
+
+      const acceptRes = await httpJson<{ status?: string; error?: { code?: string } }>(
+        `${baseUrl}/api/riders/${rider.id}/offers/${offer.offer_id}/accept`,
+        {
+          method: 'POST',
+          headers: { authorization: `Bearer ${rider.token}` },
+        },
+        offerAcceptLatencies,
+      );
+      if (acceptRes.status === 200) {
+        offersAccepted++;
+        const task = fulfillOrder(rider, offer.order_id).finally(() => {
+          inFlightFulfillments.delete(task);
         });
-        await new Promise((r) => setTimeout(r, 300));
+        inFlightFulfillments.add(task);
+        return;
       }
-    })();
+
+      seenOfferIds.delete(offer.offer_id);
+      if (acceptRes.status === 429) {
+        rateLimitHits++;
+      }
+    };
+
+    if (cfg.useStream) {
+      await Promise.all(
+        riders.map(async (rider) => {
+          const ctrl = new AbortController();
+          streamControllers.push(ctrl);
+          totalHttpRequests++;
+          const res = await fetch(`${baseUrl}/api/riders/${rider.id}/offers/stream`, {
+            headers: { authorization: `Bearer ${rider.token}` },
+            signal: ctrl.signal,
+          });
+          if (!res.ok || !res.body) {
+            throw new Error(`Offer stream failed for rider ${rider.id}: HTTP ${res.status}`);
+          }
+          const reader = res.body.getReader();
+          const decoder = new TextDecoder();
+          void (async () => {
+            let buffer = '';
+            try {
+              while (running) {
+                const { value, done } = await reader.read();
+                if (done) break;
+                buffer += decoder.decode(value, { stream: true });
+                let idx: number;
+                while ((idx = buffer.indexOf('\n\n')) !== -1) {
+                  const frame = buffer.slice(0, idx);
+                  buffer = buffer.slice(idx + 2);
+                  for (const line of frame.split('\n')) {
+                    if (!line.startsWith('data:')) continue;
+                    const payload = JSON.parse(line.slice(5).trim()) as
+                      | { type: 'snapshot'; offers: Array<{ offer_id: string; order_id: string }> }
+                      | { type: 'offer'; offer_id: string; order_id: string };
+                    if (payload.type === 'snapshot') {
+                      for (const o of payload.offers) {
+                        void acceptOfferAndFulfill(rider, o);
+                      }
+                    } else if (payload.type === 'offer') {
+                      void acceptOfferAndFulfill(rider, {
+                        offer_id: payload.offer_id,
+                        order_id: payload.order_id,
+                      });
+                    }
+                  }
+                }
+              }
+            } catch {
+              // Abort on shutdown
+            }
+          })();
+        }),
+      );
+    }
+
+    const riderWorkerLoop = cfg.useStream
+      ? Promise.resolve()
+      : (async () => {
+          while (running && ordersDelivered < cfg.orders) {
+            await runPool(riders, cfg.concurrency, async (rider) => {
+              if (!running || ordersDelivered >= cfg.orders) return;
+              const offersRes = await httpJson<{
+                offers: Array<{ offer_id: string; order_id: string }>;
+              }>(
+                `${baseUrl}/api/riders/${rider.id}/offers`,
+                {
+                  headers: { authorization: `Bearer ${rider.token}` },
+                },
+                offersPollLatencies,
+              );
+              if (offersRes.status === 429) {
+                rateLimitHits++;
+                return;
+              }
+              for (const offer of offersRes.body.offers ?? []) {
+                await acceptOfferAndFulfill(rider, offer);
+              }
+            });
+            if (cfg.pollMs > 0) {
+              await new Promise((r) => setTimeout(r, cfg.pollMs));
+            }
+          }
+        })();
 
     const orderIndices = Array.from({ length: cfg.orders }, (_, i) => i);
-    await runPool(orderIndices, 25, async (i) => {
+    await runPool(orderIndices, cfg.concurrency, async (i) => {
       const cust = customers[i % customers.length]!;
       const rest = restaurants[i % restaurants.length]!;
       const amount = 250 + (i % 100);
@@ -305,36 +414,45 @@ async function main(): Promise<void> {
       });
       const ts = Math.floor(Date.now() / 1000);
       const sig = computeWebhookSignature(env.PAYMENT_WEBHOOK_SECRET, ts, payRaw);
-      const payRes = await httpJson(`${baseUrl}/api/payments/webhook`, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          'x-signature': `t=${ts},v1=${sig}`,
+      const payRes = await httpJson(
+        `${baseUrl}/api/payments/webhook`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'x-signature': `t=${ts},v1=${sig}`,
+          },
+          body: payRaw,
         },
-        body: payRaw,
-      });
+        paymentWebhookLatencies,
+      );
       if (payRes.status !== 200) {
         throw new Error(`Order ${i} payment webhook failed: HTTP ${payRes.status}`);
       }
 
-      const readyRes = await httpJson(`${baseUrl}/api/orders/${orderId}/status`, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          authorization: `Bearer ${rest.token}`,
+      const readyRes = await httpJson(
+        `${baseUrl}/api/orders/${orderId}/status`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            authorization: `Bearer ${rest.token}`,
+          },
+          body: JSON.stringify({ status: 'READY' }),
         },
-        body: JSON.stringify({ status: 'READY' }),
-      });
+        orderReadyLatencies,
+      );
       if (readyRes.status === 429) rateLimitHits++;
     });
 
     const deadline = Date.now() + cfg.timeoutMs;
     while (ordersDelivered < cfg.orders && Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, 250));
+      await new Promise((r) => setTimeout(r, 50));
     }
 
     running = false;
     clearInterval(locationInterval);
+    for (const ctrl of streamControllers) ctrl.abort();
     await riderWorkerLoop;
     await Promise.allSettled(inFlightFulfillments);
 
@@ -361,7 +479,7 @@ async function main(): Promise<void> {
       capacityViolations = overCapRes.rows.length;
     } else {
       let httpDelivered = 0;
-      await runPool(createdOrderRefs, 25, async (ref) => {
+      await runPool(createdOrderRefs, cfg.concurrency, async (ref) => {
         const res = await httpJson<{ status: string }>(`${baseUrl}/api/orders/${ref.id}`, {
           headers: { authorization: `Bearer ${ref.token}` },
         });
@@ -382,11 +500,18 @@ async function main(): Promise<void> {
       rateLimitHits,
       doubleAssignments,
       capacityViolations,
+      totalHttpRequests,
+      httpReqPerSec: Number((totalHttpRequests / (elapsedMs / 1000)).toFixed(1)),
       ordersPerSecond: Number((cfg.orders / (elapsedMs / 1000)).toFixed(2)),
       latencyMs: {
         orderCreate: summarizeLatencies(orderCreateLatencies),
+        paymentWebhook: summarizeLatencies(paymentWebhookLatencies),
+        orderReady: summarizeLatencies(orderReadyLatencies),
         locationPing: summarizeLatencies(locationPingLatencies),
+        offersPoll: summarizeLatencies(offersPollLatencies),
         offerAccept: summarizeLatencies(offerAcceptLatencies),
+        orderPickup: summarizeLatencies(orderPickupLatencies),
+        orderDeliver: summarizeLatencies(orderDeliverLatencies),
       },
     };
 
@@ -402,13 +527,27 @@ async function main(): Promise<void> {
 
     if (cfg.cleanup && pool && redis && env.NODE_ENV !== 'production' && !cfg.baseUrl) {
       await pool.query('TRUNCATE users CASCADE');
-      const posKeys = await redis.keys('rider:pos:*');
-      const idleKeys = await redis.keys('rider:idle:*');
-      const delKeys = [RIDERS_GEO_KEY, RIDERS_LAST_SEEN_KEY, ...posKeys, ...idleKeys];
+      const [posKeys, idleKeys, activeKeys, offerKeys, syncedKeys] = await Promise.all([
+        redis.keys('rider:pos:*'),
+        redis.keys('rider:idle:*'),
+        redis.keys('rider:active_orders:*'),
+        redis.keys('rider:offers:*'),
+        redis.keys('rider:offers_synced:*'),
+      ]);
+      const delKeys = [
+        RIDERS_GEO_KEY,
+        RIDERS_LAST_SEEN_KEY,
+        ...posKeys,
+        ...idleKeys,
+        ...activeKeys,
+        ...offerKeys,
+        ...syncedKeys,
+      ];
       if (delKeys.length > 0) await redis.del(...delKeys);
     }
   } finally {
     running = false;
+    for (const ctrl of streamControllers) ctrl.abort();
     if (embeddedApp) await embeddedApp.close();
     if (workerRuntime) await workerRuntime.close();
     if (producer) await producer.close();

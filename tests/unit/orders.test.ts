@@ -135,38 +135,44 @@ describe('Orders HTTP Endpoints & Idempotency', () => {
       { request_hash: string; response_status: number; response_body: OrderRecord }
     >();
 
-    const mockClient = {
+    const pool = {
       query: vi.fn(async (sql: string, params?: unknown[]) => {
-        if (sql.includes('pg_advisory_xact_lock')) return { rows: [], rowCount: 0 };
-        if (sql.includes('FROM idempotency_keys')) {
-          const entry = idempotencyStore.get(`${params?.[0]}:${params?.[1]}`);
-          return entry ? { rows: [entry], rowCount: 1 } : { rows: [], rowCount: 0 };
-        }
-        if (sql.includes('FROM restaurants')) {
+        if (sql.includes('fast_create_order_idempotent')) {
+          const actorId = String(params?.[0]);
+          const key = String(params?.[1]);
+          const hash = String(params?.[2]);
+          const entry = idempotencyStore.get(`${actorId}:${key}`);
+          if (entry) {
+            if (entry.request_hash !== hash) {
+              return {
+                rows: [{ outcome: 'CONFLICT', response_status: 409, order_json: null }],
+                rowCount: 1,
+              };
+            }
+            return {
+              rows: [
+                {
+                  outcome: 'REPLAYED',
+                  response_status: entry.response_status,
+                  order_json: entry.response_body,
+                },
+              ],
+              rowCount: 1,
+            };
+          }
+          idempotencyStore.set(`${actorId}:${key}`, {
+            request_hash: hash,
+            response_status: 201,
+            response_body: storedOrder,
+          });
           return {
-            rows: [{ id: storedOrder.restaurant_id, lat: 12.9716, lng: 77.5946 }],
+            rows: [{ outcome: 'CREATED', response_status: 201, order_json: storedOrder }],
             rowCount: 1,
           };
         }
-        if (sql.includes('INSERT INTO orders')) {
-          return { rows: [storedOrder], rowCount: 1 };
-        }
-        if (sql.includes('INSERT INTO idempotency_keys')) {
-          idempotencyStore.set(`${params?.[0]}:${params?.[1]}`, {
-            request_hash: String(params?.[2]),
-            response_status: Number(params?.[4]),
-            response_body: JSON.parse(String(params?.[5])) as OrderRecord,
-          });
-          return { rows: [], rowCount: 1 };
-        }
         return { rows: [], rowCount: 0 };
       }),
-      release: vi.fn(),
-    };
-
-    const pool = {
-      query: vi.fn(),
-      connect: vi.fn().mockResolvedValue(mockClient),
+      connect: vi.fn(),
     } as unknown as Pool;
     const redis = { ping: vi.fn() } as unknown as Redis;
     const app = await buildApp({ env: testEnv, pool, redis });
@@ -242,6 +248,74 @@ describe('Orders HTTP Endpoints & Idempotency', () => {
 
     expect(res.statusCode).toBe(403);
     expect(res.json().error.code).toBe('FORBIDDEN');
+    await app.close();
+  });
+
+  it('transitions ACCEPTED -> READY via single CTE forwarding restaurant coords and handles idempotent ACCEPTED noop', async () => {
+    const readyOrder = makeOrder({
+      status: 'READY',
+      payment_status: 'SUCCEEDED',
+      ready_at: new Date().toISOString(),
+    });
+    const acceptedOrder = makeOrder({ status: 'ACCEPTED', payment_status: 'SUCCEEDED' });
+    const onOrderReady = vi.fn().mockResolvedValue(undefined);
+
+    const pool = {
+      query: vi.fn(async (_sql: string, params?: unknown[]) => {
+        if (params?.[1] === 'READY') {
+          return {
+            rows: [
+              {
+                before_row: acceptedOrder,
+                after_row: readyOrder,
+                rest_coords: { lat: 12.9716, lng: 77.5946 },
+                cancelled_offers: [],
+              },
+            ],
+            rowCount: 1,
+          };
+        }
+        return {
+          rows: [
+            {
+              before_row: acceptedOrder,
+              after_row: null,
+              rest_coords: null,
+              cancelled_offers: [],
+            },
+          ],
+          rowCount: 1,
+        };
+      }),
+      connect: vi.fn(),
+    } as unknown as Pool;
+    const redis = { ping: vi.fn() } as unknown as Redis;
+    const app = await buildApp({ env: testEnv, pool, redis, orderHooks: { onOrderReady } });
+
+    const restToken = signActorToken(
+      { id: acceptedOrder.restaurant_id, role: 'restaurant' },
+      testEnv,
+    );
+
+    const idempRes = await app.inject({
+      method: 'POST',
+      url: `/api/orders/${acceptedOrder.id}/status`,
+      headers: { authorization: `Bearer ${restToken}` },
+      payload: { status: 'ACCEPTED' },
+    });
+    expect(idempRes.statusCode).toBe(200);
+    expect(idempRes.json().status).toBe('ACCEPTED');
+
+    const readyRes = await app.inject({
+      method: 'POST',
+      url: `/api/orders/${readyOrder.id}/status`,
+      headers: { authorization: `Bearer ${restToken}` },
+      payload: { status: 'READY' },
+    });
+    expect(readyRes.statusCode).toBe(200);
+    expect(readyRes.json().status).toBe('READY');
+    expect(onOrderReady).toHaveBeenCalledWith(readyOrder.id, { lat: 12.9716, lng: 77.5946 });
+
     await app.close();
   });
 });
