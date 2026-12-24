@@ -6,6 +6,7 @@ import { signActorToken } from '../../src/shared/auth/jwt.js';
 import { buildApp } from '../../src/shared/http/app.js';
 import { computeOrderEtaSeconds } from '../../src/modules/tracking/tracking.eta.js';
 import {
+  getOrderTrackingSnapshot,
   orderTrackChannel,
   publishTrackingForRiderMovement,
 } from '../../src/modules/tracking/tracking.service.js';
@@ -136,6 +137,55 @@ describe('Live Tracking & Dynamic ETA (M5)', () => {
     expect(res.statusCode).toBe(403);
     expect(res.json().error.code).toBe('FORBIDDEN');
 
+    const queryAuthRes = await app.inject({
+      method: 'GET',
+      url: `/api/orders/${orderId}/track?token=${otherToken}`,
+    });
+    expect(queryAuthRes.statusCode).toBe(403);
+    expect(queryAuthRes.json().error.code).toBe('FORBIDDEN');
+
     await app.close();
+  });
+
+  it('redacts rider_location after order is DELIVERED', async () => {
+    const orderId = '11111111-1111-4111-8111-111111111111';
+    const customerId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const pool = {
+      query: vi.fn().mockResolvedValue({
+        rows: [
+          {
+            id: orderId,
+            customer_id: customerId,
+            restaurant_id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+            rider_id: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
+            status: 'DELIVERED',
+            delivery_lat: 12.98,
+            delivery_lng: 77.6,
+            rest_lat: 12.97,
+            rest_lng: 77.59,
+            updated_at: new Date(),
+          },
+        ],
+        rowCount: 1,
+      }),
+    } as unknown as Pool;
+
+    const redis = {
+      zscore: vi.fn().mockResolvedValue(String(Date.now())),
+      hgetall: vi.fn().mockResolvedValue({
+        lat: '12.985',
+        lng: '77.605',
+        updated_at: String(Date.now()),
+      }),
+    } as unknown as Redis;
+
+    const snap = await getOrderTrackingSnapshot(pool, redis, orderId, 60, {
+      id: customerId,
+      role: 'customer',
+    });
+
+    expect(snap.status).toBe('DELIVERED');
+    expect(snap.eta_seconds).toBe(0);
+    expect(snap.rider_location).toBeNull();
   });
 });

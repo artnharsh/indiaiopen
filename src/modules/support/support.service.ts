@@ -304,7 +304,7 @@ export async function getOpsDelaySummary(
     `SELECT id, status
      FROM orders
      WHERE status NOT IN ('DELIVERED', 'CANCELLED')
-     ORDER BY created_at DESC
+     ORDER BY created_at ASC
      LIMIT 200`,
   );
 

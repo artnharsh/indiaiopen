@@ -4,7 +4,8 @@ import type { Pool } from 'pg';
 import type { Redis } from 'ioredis';
 import { z } from 'zod';
 import type { Env } from '../../config/env.js';
-import { createAuthenticateHook } from '../../shared/auth/jwt.js';
+import { verifyActorToken } from '../../shared/auth/jwt.js';
+import { AppError } from '../../shared/errors/app-error.js';
 import { getOrderTrackingSnapshot, orderTrackChannel } from './tracking.service.js';
 
 interface TrackingRoutesOptions {
@@ -17,34 +18,77 @@ const trackParamsSchema = z.object({
   id: z.string().uuid(),
 });
 
+const trackQuerySchema = z.object({
+  token: z.string().min(1).optional(),
+});
+
 export const trackingRoutes: FastifyPluginAsync<TrackingRoutesOptions> = async (
   fastify,
   opts,
 ) => {
   const app = fastify.withTypeProvider<ZodTypeProvider>();
-  const authenticate = createAuthenticateHook(opts.env);
 
   app.get(
     '/:id/track',
     {
-      preHandler: [authenticate],
       schema: {
         tags: ['tracking'],
         summary: 'Subscribe to real-time order status, rider location, and ETA updates (SSE)',
         security: [{ bearerAuth: [] }],
         params: trackParamsSchema,
+        querystring: trackQuerySchema,
       },
     },
     async (request, reply) => {
+      const authHeader = request.headers.authorization;
+      const bearerToken =
+        authHeader && authHeader.startsWith('Bearer ')
+          ? authHeader.slice('Bearer '.length).trim()
+          : undefined;
+      const rawToken = bearerToken || request.query.token;
+      if (!rawToken) {
+        throw new AppError(401, 'UNAUTHORIZED', 'Missing authorization token');
+      }
+      const actor = verifyActorToken(rawToken, opts.env);
       const orderId = request.params.id;
-      const initialSnapshot = await getOrderTrackingSnapshot(
-        opts.pool,
-        opts.redis,
-        orderId,
-        opts.env.RIDER_OFFLINE_SECONDS,
-        request.actor!,
-        'snapshot',
-      );
+      const channel = orderTrackChannel(orderId);
+
+      // Subscribe before reading initial snapshot so events during snapshot query are buffered
+      const buffered: string[] = [];
+      let snapshotSent = false;
+      let subscriber: Redis | null = null;
+      let closed = false;
+
+      if (typeof opts.redis.duplicate === 'function') {
+        subscriber = opts.redis.duplicate();
+        subscriber.on('message', (msgChannel, message) => {
+          if (msgChannel !== channel || closed) return;
+          if (!snapshotSent) {
+            buffered.push(message);
+          } else if (!reply.raw.writableEnded) {
+            reply.raw.write(`data: ${message}\n\n`);
+          }
+        });
+        await subscriber.subscribe(channel);
+      }
+
+      let initialSnapshot;
+      try {
+        initialSnapshot = await getOrderTrackingSnapshot(
+          opts.pool,
+          opts.redis,
+          orderId,
+          opts.env.RIDER_OFFLINE_SECONDS,
+          actor,
+          'snapshot',
+        );
+      } catch (err) {
+        if (subscriber) {
+          await subscriber.unsubscribe(channel).catch(() => {});
+          await subscriber.quit().catch(() => {});
+        }
+        throw err;
+      }
 
       reply.hijack();
       const raw = reply.raw;
@@ -62,18 +106,11 @@ export const trackingRoutes: FastifyPluginAsync<TrackingRoutesOptions> = async (
       };
 
       writeEvent(JSON.stringify(initialSnapshot));
-
-      const channel = orderTrackChannel(orderId);
-      let subscriber: Redis | null = null;
-      if (typeof opts.redis.duplicate === 'function') {
-        subscriber = opts.redis.duplicate();
-        subscriber.on('message', (msgChannel, message) => {
-          if (msgChannel === channel) {
-            writeEvent(message);
-          }
-        });
-        await subscriber.subscribe(channel);
+      for (const msg of buffered) {
+        writeEvent(msg);
       }
+      buffered.length = 0;
+      snapshotSent = true;
 
       const heartbeat = setInterval(() => {
         if (!raw.writableEnded) {
@@ -82,7 +119,6 @@ export const trackingRoutes: FastifyPluginAsync<TrackingRoutesOptions> = async (
       }, 15_000);
       heartbeat.unref();
 
-      let closed = false;
       const cleanup = () => {
         if (closed) return;
         closed = true;

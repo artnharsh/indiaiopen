@@ -9,7 +9,11 @@ import {
   type DispatchJobData,
   type DispatchProducer,
 } from './dispatch.queue.js';
-import { dispatchOrderToNearestRider, handleOfferTimeout } from './dispatch.service.js';
+import {
+  dispatchOrderToNearestRider,
+  handleOfferTimeout,
+  sweepUnassignedReadyOrders,
+} from './dispatch.service.js';
 
 export interface DispatchWorkerRuntime {
   worker: Worker<DispatchJobData>;
@@ -54,6 +58,9 @@ export function startDispatchWorker(deps: {
   const sweepInterval = setInterval(() => {
     void pruneOfflineRiders(deps.redis, deps.env.RIDER_OFFLINE_SECONDS).catch((err) => {
       console.error('Offline rider sweep failed:', err);
+    });
+    void sweepUnassignedReadyOrders(deps.pool, deps.producer).catch((err) => {
+      console.error('Unassigned READY order sweep failed:', err);
     });
   }, 15_000);
   sweepInterval.unref();

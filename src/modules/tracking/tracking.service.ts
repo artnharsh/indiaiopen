@@ -79,8 +79,11 @@ export async function getOrderTrackingSnapshot(
     });
   }
 
-  const riderSnap = row.rider_id
-    ? await getRiderLocation(redis, row.rider_id, offlineSeconds)
+  const shouldExposeRiderLocation =
+    Boolean(row.rider_id) && row.status !== 'DELIVERED' && row.status !== 'CANCELLED';
+
+  const riderSnap = shouldExposeRiderLocation
+    ? await getRiderLocation(redis, row.rider_id!, offlineSeconds)
     : null;
 
   const etaSeconds = computeOrderEtaSeconds({

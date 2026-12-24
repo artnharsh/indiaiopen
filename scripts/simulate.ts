@@ -333,7 +333,7 @@ async function main(): Promise<void> {
       throw new Error(`Simulator verification failed: ${JSON.stringify(summary)}`);
     }
 
-    if (cfg.cleanup) {
+    if (cfg.cleanup && env.NODE_ENV !== 'production' && !cfg.baseUrl) {
       await pool.query('TRUNCATE users CASCADE');
       const posKeys = await redis.keys('rider:pos:*');
       const delKeys = [RIDERS_GEO_KEY, RIDERS_LAST_SEEN_KEY, ...posKeys];

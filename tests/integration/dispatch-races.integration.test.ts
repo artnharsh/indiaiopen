@@ -268,6 +268,27 @@ describe('G1 Integration Tests: Dispatch Races, Timeouts, Webhooks & Idempotency
     expect(lateAccept.statusCode).toBe(409);
     expect(lateAccept.json().error.code).toBe('OFFER_EXPIRED');
 
+    // Also verify direct late-accept on an expired PENDING row persists EXPIRED in DB
+    const expiredOfferRes = await pool.query<{ id: string }>(
+      `INSERT INTO dispatch_offers (order_id, rider_id, status, attempt_number, expires_at)
+       VALUES ($1, $2, 'PENDING', 99, NOW() - INTERVAL '5 seconds')
+       RETURNING id`,
+      [order.id, r1!.id],
+    );
+    const expiredId = expiredOfferRes.rows[0]!.id;
+    const directLate = await app.inject({
+      method: 'POST',
+      url: `/api/riders/${r1!.id}/offers/${expiredId}/accept`,
+      headers: { authorization: `Bearer ${r1!.token}` },
+    });
+    expect(directLate.statusCode).toBe(409);
+    expect(directLate.json().error.code).toBe('OFFER_EXPIRED');
+    const persisted = await pool.query<{ status: string }>(
+      'SELECT status FROM dispatch_offers WHERE id = $1',
+      [expiredId],
+    );
+    expect(persisted.rows[0]?.status).toBe('EXPIRED');
+
     const r2Accept = await app.inject({
       method: 'POST',
       url: `/api/riders/${r2!.id}/offers/${offers2[0]!.offer_id}/accept`,

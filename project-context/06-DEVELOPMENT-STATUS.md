@@ -17,9 +17,14 @@
   - Env-toggleable Redis rate limiting (`RATE_LIMIT_ENABLED`, per-actor JWT keying)
   - Public `GET /` landing info & `GET /health`
 - **Testing & Benchmarks (`G1`, `G2`)**:
-  - `tests/unit/*`: 9 test files, 33/33 unit tests passing
+  - `tests/unit/*`: 9 test files, 34/34 unit tests passing
   - `tests/integration/dispatch-races.integration.test.ts`: 5/5 real PostgreSQL/Redis/BullMQ concurrency tests passing
-  - `scripts/simulate.ts`: Verified `300` orders across `100` moving riders in `4.98s` (`0` double assignments, `0` capacity violations, `0` rate-limit rejections)
+  - `scripts/simulate.ts`: Verified `300` orders across `100` moving riders in `4.86s` (`0` double assignments, `0` capacity violations, `0` rate-limit rejections)
+- **Post-Review Hardening**:
+  - Added 15s worker sweep (`sweepUnassignedReadyOrders`) + capped backoff so `READY` orders never stay permanently stuck if all riders are temporarily busy.
+  - Committed `EXPIRED` offer status + audit event outside throw-rollback scope in `acceptDispatchOffer` (verified against live PostgreSQL).
+  - Redacted `rider_location` on `DELIVERED`/`CANCELLED` orders, subscribed SSE before reading initial snapshot, and added `?token=` EventSource query auth on `/api/orders/:id/track`.
+  - Enabled `AUTO_MIGRATE: "true"` in `docker-compose.yml`, sorted `/ops/delays` oldest-first (`ASC`), guarded `TRUNCATE` in `scripts/simulate.ts` against production, and expanded `npm run typecheck` (`tsconfig.typecheck.json`) to cover `src/`, `tests/`, and `scripts/`.
 - **Commit 12 (Submission Polish & Deployment Readiness)**:
   - Extracted `src/shared/db/migrate.ts` + added `AUTO_MIGRATE` and `ENABLE_EMBEDDED_WORKER` env toggles in `src/config/env.ts` / `src/server.ts` / `.env.example` for single-container Render or multi-container Docker Compose deployments.
   - Added root `ARCHITECTURE.md` (Mermaid diagram, PostgreSQL + Redis data model, concurrency trade-offs) and expanded root `README.md` (setup, `.env.example`, `/api/eval/actors` test logins, feature status table, SSE/tool docs, AI usage log).

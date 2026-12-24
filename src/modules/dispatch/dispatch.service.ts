@@ -195,8 +195,35 @@ async function recordNoRiderAndRetry(
   }
 
   if (retryCount < 60) {
-    await producer.enqueueDispatchOrder(orderId, 500, retryCount + 1);
+    const backoffMs = Math.min(5000, Math.round(500 * Math.pow(1.5, Math.min(retryCount, 6))));
+    await producer.enqueueDispatchOrder(orderId, backoffMs, retryCount + 1);
   }
+}
+
+export async function sweepUnassignedReadyOrders(
+  pool: Pool,
+  producer: DispatchProducer,
+): Promise<number> {
+  const res = await pool.query<{ id: string }>(
+    `SELECT o.id
+     FROM orders o
+     WHERE o.status = 'READY'
+       AND o.rider_id IS NULL
+       AND NOT EXISTS (
+         SELECT 1
+         FROM dispatch_offers doff
+         WHERE doff.order_id = o.id
+           AND doff.status = 'PENDING'
+           AND doff.expires_at > NOW()
+       )
+     ORDER BY o.ready_at ASC NULLS LAST, o.created_at ASC
+     LIMIT 50`,
+  );
+
+  for (const row of res.rows) {
+    await producer.enqueueDispatchOrder(row.id, 0, 0);
+  }
+  return res.rows.length;
 }
 
 export async function handleOfferTimeout(
@@ -296,8 +323,13 @@ export async function acceptDispatchOffer(
            WHERE id = $1 AND status = 'PENDING'`,
           [offerId],
         );
+        await recordOrderEvent(client, offer.order_id, 'DISPATCH_OFFER_EXPIRED', {
+          offer_id: offerId,
+          rider_id: riderId,
+          source: 'late_accept',
+        });
       }
-      throw new AppError(409, 'OFFER_EXPIRED', 'Dispatch offer has expired');
+      return { outcome: 'EXPIRED' as const };
     }
 
     if (offer.status !== 'PENDING') {
@@ -368,17 +400,24 @@ export async function acceptDispatchOffer(
     });
 
     return {
-      offer_id: offerId,
-      order_id: updatedOrder.id,
-      rider_id: riderId,
-      status: 'ACCEPTED' as const,
-      order: updatedOrder,
+      outcome: 'ACCEPTED' as const,
+      result: {
+        offer_id: offerId,
+        order_id: updatedOrder.id,
+        rider_id: riderId,
+        status: 'ACCEPTED' as const,
+        order: updatedOrder,
+      },
     };
   });
 
-  if (hooks.onOrderStatusChanged) {
-    await hooks.onOrderStatusChanged(accepted.order);
+  if (accepted.outcome === 'EXPIRED') {
+    throw new AppError(409, 'OFFER_EXPIRED', 'Dispatch offer has expired');
   }
 
-  return accepted;
+  if (hooks.onOrderStatusChanged) {
+    await hooks.onOrderStatusChanged(accepted.result.order);
+  }
+
+  return accepted.result;
 }

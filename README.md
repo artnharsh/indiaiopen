@@ -117,7 +117,7 @@ npm run typecheck
 npm run lint
 npm run build
 
-# Unit tests (9 files, 33 tests)
+# Unit tests (9 files, 34 tests)
 npm test
 
 # Integration race tests (requires running Postgres + Redis)

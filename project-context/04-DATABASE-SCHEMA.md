@@ -81,5 +81,7 @@
 ## Redis Data Structures (Ephemeral / High-Throughput)
 - `riders:geo` (`GEO`): Stores online rider coordinates (`GEOADD` / `GEOSEARCH`).
 - `riders:last_seen` (`ZSET`): Member `riderId`, score `unix_ms` of latest ping (filter `>= now - 60000`).
-- `rider:pos:{riderId}` (`HASH`): Latest `lat`, `lng`, `updatedAt` for fast SSE ETA calculation.
+- `rider:pos:{riderId}` (`HASH`, TTL `120s`): Latest `lat`, `lng`, `updated_at` for fast SSE ETA calculation.
 - `order:track:{orderId}` (`Pub/Sub channel`): Live status, coordinates, and ETA events.
+- `tomato:dispatch` (`BullMQ`): Queue for `dispatch-order` and 30s delayed `offer-timeout` jobs (`bull:tomato-dispatch:*`).
+- `tomato:ratelimit:*`: Per-actor rate-limiting counters when `RATE_LIMIT_ENABLED=true`.

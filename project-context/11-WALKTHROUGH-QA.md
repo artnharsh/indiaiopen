@@ -21,7 +21,7 @@
 - **Status**: Implemented in Commit 6 (`src/modules/dispatch/dispatch.service.ts`, `src/modules/dispatch/dispatch.worker.ts`).
 - **Answer**:
   - When an offer is created, BullMQ schedules a delayed `offer-timeout` job (`OFFER_TIMEOUT_SECONDS * 1000` ms = 30s). When it fires, `handleOfferTimeout` atomically runs `UPDATE dispatch_offers SET status = 'EXPIRED' WHERE id = $1 AND status = 'PENDING'` and re-enqueues `dispatch-order` if the order is still `READY` and unassigned, cascading to the next nearest eligible rider.
-  - If the original rider calls `POST /api/riders/:id/offers/:offerId/accept` after 30s — even in the millisecond before the worker job runs — `acceptDispatchOffer` checks both `offer.status === 'EXPIRED'` and `expires_at <= Date.now()`, marks the stale pending row `EXPIRED`, rolls back without touching `orders` or `riders`, and returns `409 OFFER_EXPIRED`.
+  - If the original rider calls `POST /api/riders/:id/offers/:offerId/accept` after 30s — even in the millisecond before the worker job runs — `acceptDispatchOffer` detects `offer.status === 'EXPIRED'` or `expires_at <= Date.now()`, commits the `'EXPIRED'` status and `DISPATCH_OFFER_EXPIRED` event inside the transaction, and then throws `409 OFFER_EXPIRED` *after* the transaction commits so the expired state persists without touching `orders` or `riders`.
 
 ### Q3. How do rider location writes scale (every 5 seconds)?
 - **Status**: Implemented in Commit 5 (`src/modules/riders/riders.location.ts`).
@@ -142,3 +142,12 @@
 - **Why**: Avoids requiring `tsx` devDependencies in production containers when migrating and ensures evaluators can inspect architecture, test credentials, and `/docs` immediately in an incognito window.
 - **Q: How does the system run cleanly on both multi-container Docker Compose and single-service PaaS hosts like Render?**
   - **A**: By default (`ENABLE_EMBEDDED_WORKER=false`), `dist/server.js` only enqueues BullMQ jobs while `dist/worker.js` consumes them separately. Setting `ENABLE_EMBEDDED_WORKER=true` and `AUTO_MIGRATE=true` lets one container apply SQL migrations on boot and run both HTTP/SSE and the BullMQ dispatch worker while still communicating strictly through the Redis queue (never inside HTTP handlers).
+
+### Post-Review Hardening: Dispatch Recovery, EXPIRED Persistence & SSE Privacy
+- **What was built**:
+  - `src/modules/dispatch/dispatch.service.ts` & `dispatch.worker.ts`: Added `sweepUnassignedReadyOrders` (15s worker sweep) + capped exponential backoff, and fixed `acceptDispatchOffer` to commit `EXPIRED` + `DISPATCH_OFFER_EXPIRED` before throwing `409 OFFER_EXPIRED`.
+  - `src/modules/tracking/tracking.service.ts` & `tracking.routes.ts`: Redacted `rider_location` after `DELIVERED`/`CANCELLED`, subscribed to Redis Pub/Sub *before* snapshot read (buffering mid-read messages), and supported optional `?token=` query auth for `EventSource`.
+  - `docker-compose.yml`, `src/modules/support/support.service.ts`, `scripts/simulate.ts`, `tsconfig.typecheck.json`: Enabled `AUTO_MIGRATE=true` on `api` container, changed `/ops/delays` to `ORDER BY created_at ASC`, guarded simulator `TRUNCATE`, and expanded `typecheck` across `src/`, `tests/`, and `scripts/`.
+- **Why**: Fixes real edge-case bugs identified during code review (rollback undoing late-accept `EXPIRED` writes, burst retry exhaustion stranding orders, post-delivery rider GPS exposure, and SSE snapshot race).
+- **Q: Why commit the `EXPIRED` status before throwing `409 OFFER_EXPIRED` in `acceptDispatchOffer`?**
+  - **A**: Throwing inside `withTransaction` issues a PostgreSQL `ROLLBACK`, which previously wiped out the `UPDATE dispatch_offers SET status = 'EXPIRED'`. Returning `{ outcome: 'EXPIRED' }` so `withTransaction` commits first — and throwing `AppError(409, 'OFFER_EXPIRED')` right after — preserves row locking during the update while persisting `EXPIRED` and `DISPATCH_OFFER_EXPIRED` atomically.

@@ -38,6 +38,7 @@ services:
     environment:
       DATABASE_URL: postgres://tomato:tomato@postgres:5432/tomato_live
       REDIS_URL: redis://redis:6379
+      AUTO_MIGRATE: "true"
     ports:
       - "3000:3000"
     depends_on:
@@ -56,6 +57,7 @@ services:
     environment:
       DATABASE_URL: postgres://tomato:tomato@postgres:5432/tomato_live
       REDIS_URL: redis://redis:6379
+      AUTO_MIGRATE: "true"
     depends_on:
       postgres:
         condition: service_healthy
