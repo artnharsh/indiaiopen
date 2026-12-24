@@ -41,9 +41,7 @@ function elapsedSeconds(iso: string | null, nowMs: number): number {
   return Math.max(0, Math.floor((nowMs - new Date(iso).getTime()) / 1000));
 }
 
-export function classifyOrderDelay(
-  input: DelayClassificationInput,
-): DelayClassificationResult {
+export function classifyOrderDelay(input: DelayClassificationInput): DelayClassificationResult {
   const nowMs = input.nowMs ?? Date.now();
   const evidence: string[] = [];
 

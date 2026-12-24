@@ -14,6 +14,7 @@ import type { Env } from '../../config/env.js';
 import { AppError, formatErrorResponse } from '../errors/app-error.js';
 import { verifyActorToken } from '../auth/jwt.js';
 import { buildLoggerOptions } from '../logger/logger.js';
+import { authRoutes } from '../../modules/auth/auth.routes.js';
 import { evalRoutes } from '../../modules/eval/eval.routes.js';
 import { ordersRoutes } from '../../modules/orders/orders.routes.js';
 import { paymentsRoutes } from '../../modules/payments/payments.routes.js';
@@ -137,7 +138,9 @@ export async function buildApp(deps: AppDependencies): Promise<FastifyInstance> 
     request.log.error({ err: error }, 'Unhandled request error');
     return reply
       .status(500)
-      .send(formatErrorResponse('INTERNAL_SERVER_ERROR', 'An unexpected error occurred', request.id));
+      .send(
+        formatErrorResponse('INTERNAL_SERVER_ERROR', 'An unexpected error occurred', request.id),
+      );
   });
 
   app.setNotFoundHandler((request, reply) => {
@@ -172,6 +175,12 @@ export async function buildApp(deps: AppDependencies): Promise<FastifyInstance> 
         message: err instanceof Error ? err.message : 'Dependency check failed',
       });
     }
+  });
+
+  await app.register(authRoutes, {
+    prefix: '/api/auth',
+    env: deps.env,
+    pool: deps.pool,
   });
 
   await app.register(evalRoutes, {

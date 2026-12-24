@@ -67,10 +67,7 @@ export function verifyWebhookSignature(params: {
   const expectedBuf = Buffer.from(expectedHex, 'hex');
   const providedBuf = Buffer.from(v1, 'hex');
 
-  if (
-    expectedBuf.length !== providedBuf.length ||
-    !timingSafeEqual(expectedBuf, providedBuf)
-  ) {
+  if (expectedBuf.length !== providedBuf.length || !timingSafeEqual(expectedBuf, providedBuf)) {
     throw new AppError(401, 'INVALID_WEBHOOK_SIGNATURE', 'Webhook signature verification failed');
   }
 

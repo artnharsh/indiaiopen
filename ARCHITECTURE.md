@@ -25,6 +25,7 @@ flowchart LR
 ```
 
 ## 2. Module & Process Boundaries
+
 - **Modular Monolith with Decoupled Worker (`src/server.ts` & `src/worker.ts`)**:
   - `src/modules/eval/` — Env-gated (`ENABLE_EVAL_HOOKS`) actor seeding for `riders`, `restaurants`, and `customers`.
   - `src/modules/orders/` — Idempotent order creation (`Idempotency-Key` + `pg_advisory_xact_lock`), strict state machine (`PLACED -> ACCEPTED -> READY -> PICKED_UP -> DELIVERED` / `CANCELLED`), and `onOrderReady` queue hook.
@@ -38,6 +39,7 @@ flowchart LR
 ## 3. Data Model
 
 ### PostgreSQL (`migrations/001_initial_schema.sql`)
+
 - `users`: `id (UUID PK)`, `role (customer|restaurant|rider|admin)`, `name`, `email`
 - `restaurants`: `id (PK/FK -> users)`, `lat`, `lng`
 - `riders`: `id (PK/FK -> users)`, `capacity (> 0)`, `active_orders (0..capacity)`, `is_online`, `last_seen_at`
@@ -48,6 +50,7 @@ flowchart LR
 - `order_events`: Audit timeline (`ORDER_PLACED`, `PAYMENT_SUCCEEDED`, `DISPATCH_OFFERED`, `DISPATCH_OFFER_EXPIRED`, `DISPATCH_NO_RIDER_AVAILABLE`, `RIDER_ASSIGNED`, etc.)
 
 ### Redis
+
 - `riders:geo` (`GEO`) — Active rider coordinates (`GEOADD` / `GEOSEARCH`)
 - `riders:last_seen` (`ZSET`) — Millisecond ping timestamps for 60s offline exclusion & pruning
 - `rider:pos:{riderId}` (`HASH`, TTL `120s`) — Fast O(1) coordinate lookup for SSE ETA updates
@@ -56,6 +59,7 @@ flowchart LR
 - `tomato:ratelimit:*` — Per-actor rate-limiting counters when `RATE_LIMIT_ENABLED=true`
 
 ## 4. Key Trade-Offs & Concurrency Guarantees
+
 1. **PostgreSQL (`pg`) SQL Transactions vs Heavy ORM**: Direct SQL gives deterministic control over `SELECT ... FOR UPDATE`, `pg_advisory_xact_lock`, partial unique indexes (`uq_dispatch_offers_accepted_order`), and single-row `LIMIT 1 FOR UPDATE OF r SKIP LOCKED` candidate reservation — preventing double assignment and over-capacity under parallel bursts.
 2. **Redis GEO + `last_seen` ZSET vs Relational GPS Writes**: Writing 5s rider GPS pings only to Redis (`O(log N)`) avoids PostgreSQL write amplification while enabling sub-millisecond radius queries and 60s offline detection.
 3. **BullMQ Delayed Jobs vs In-Memory `setTimeout` / DB Cron**: Delayed `offer-timeout` jobs survive process restarts and distribute cleanly across workers without polling PostgreSQL.

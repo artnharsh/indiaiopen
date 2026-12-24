@@ -73,13 +73,17 @@ export function validateStatusTransition(
   order: OrderRecord,
   nextStatus: OrderStatus,
   actor: AuthActor,
-): void {
+): 'NOOP_IDEMPOTENT' | 'TRANSITION' {
   if (order.status === nextStatus) {
-    throw new AppError(
-      409,
-      'INVALID_STATE_TRANSITION',
-      `Order is already in status ${nextStatus}`,
-    );
+    if (
+      order.status === 'ACCEPTED' &&
+      order.payment_status === 'SUCCEEDED' &&
+      (actor.role === 'restaurant' || actor.role === 'admin')
+    ) {
+      assertOrderOwnership(actor, order);
+      return 'NOOP_IDEMPOTENT';
+    }
+    throw new AppError(409, 'INVALID_STATE_TRANSITION', `Order is already in status ${nextStatus}`);
   }
 
   const allowedNext = ALLOWED_TRANSITIONS[order.status];
@@ -105,11 +109,7 @@ export function validateStatusTransition(
   assertOrderOwnership(actor, order);
 
   if (nextStatus === 'ACCEPTED' && order.payment_status !== 'SUCCEEDED') {
-    throw new AppError(
-      409,
-      'PAYMENT_REQUIRED',
-      'Order cannot be accepted before payment succeeds',
-    );
+    throw new AppError(409, 'PAYMENT_REQUIRED', 'Order cannot be accepted before payment succeeds');
   }
 
   if (nextStatus === 'PICKED_UP' && !order.rider_id) {
@@ -119,4 +119,6 @@ export function validateStatusTransition(
       'Order cannot be picked up before a rider is assigned',
     );
   }
+
+  return 'TRANSITION';
 }

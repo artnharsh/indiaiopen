@@ -1,23 +1,27 @@
 # 04 - Database Schema
 
-> **Status**: PostgreSQL DDL (`migrations/001_initial_schema.sql`), Redis GEO/ZSET/Hash location keys, BullMQ (`tomato:dispatch`), and Redis Pub/Sub (`order:track:{orderId}`) are all implemented.
+> **Status**: PostgreSQL DDL (`migrations/001_initial_schema.sql`, `migrations/002_auth_credentials.sql`), Redis GEO/ZSET/Hash location keys, BullMQ (`tomato:dispatch`), and Redis Pub/Sub (`order:track:{orderId}`) are all implemented.
 
 ## Relational Tables (PostgreSQL)
 
 ### 1. `users` (Actors: `customer`, `restaurant`, `rider`, `admin`)
+
 - `id` (UUID, PK)
 - `role` (`TEXT` / enum: `customer | restaurant | rider | admin`, NOT NULL)
 - `name` (`TEXT`)
 - `email` (`TEXT`, UNIQUE, nullable for eval actors)
+- `password_hash` (`TEXT`, nullable for eval actors, scrypt `salt:hash`)
 - `created_at` (`TIMESTAMPTZ`, default `NOW()`)
 
 ### 2. `restaurants`
+
 - `id` (UUID, PK, FK -> `users.id`)
 - `lat` (`DOUBLE PRECISION`, NOT NULL)
 - `lng` (`DOUBLE PRECISION`, NOT NULL)
 - `created_at` (`TIMESTAMPTZ`, default `NOW()`)
 
 ### 3. `riders`
+
 - `id` (UUID, PK, FK -> `users.id`)
 - `capacity` (`INTEGER`, NOT NULL, default `2`, CHECK `capacity > 0`)
 - `active_orders` (`INTEGER`, NOT NULL, default `0`, CHECK `active_orders >= 0 AND active_orders <= capacity`)
@@ -26,6 +30,7 @@
 - `created_at` (`TIMESTAMPTZ`, default `NOW()`)
 
 ### 4. `orders`
+
 - `id` (UUID, PK)
 - `customer_id` (`UUID`, FK -> `users.id`, NOT NULL)
 - `restaurant_id` (`UUID`, FK -> `restaurants.id`, NOT NULL)
@@ -41,6 +46,7 @@
 - **Indexes**: `(status, created_at)`, `(customer_id, created_at DESC)`, `(rider_id, status)`.
 
 ### 5. `idempotency_keys`
+
 - `key` (`TEXT`, NOT NULL)
 - `actor_id` (`UUID`, NOT NULL)
 - `request_hash` (`TEXT`, NOT NULL)
@@ -51,6 +57,7 @@
 - **Constraint**: `PRIMARY KEY (actor_id, key)`.
 
 ### 6. `payment_events`
+
 - `event_id` (`TEXT`, PK) — webhook `id` for idempotent deduplication
 - `order_id` (`UUID`, FK -> `orders.id`, NOT NULL)
 - `event_type` (`TEXT`, NOT NULL)
@@ -59,6 +66,7 @@
 - `processed_at` (`TIMESTAMPTZ`, default `NOW()`)
 
 ### 7. `dispatch_offers`
+
 - `id` (`UUID`, PK)
 - `order_id` (`UUID`, FK -> `orders.id`, NOT NULL)
 - `rider_id` (`UUID`, FK -> `riders.id`, NOT NULL)
@@ -72,6 +80,7 @@
   - Index `(rider_id, status, expires_at)` for fast `GET /api/riders/:id/offers`.
 
 ### 8. `order_events` (Audit Timeline for Tracking & AI Support)
+
 - `id` (`BIGSERIAL`, PK)
 - `order_id` (`UUID`, FK -> `orders.id`, NOT NULL)
 - `event_type` (`TEXT`, NOT NULL)
@@ -79,6 +88,7 @@
 - `created_at` (`TIMESTAMPTZ`, default `NOW()`)
 
 ## Redis Data Structures (Ephemeral / High-Throughput)
+
 - `riders:geo` (`GEO`): Stores online rider coordinates (`GEOADD` / `GEOSEARCH`).
 - `riders:last_seen` (`ZSET`): Member `riderId`, score `unix_ms` of latest ping (filter `>= now - 60000`).
 - `rider:pos:{riderId}` (`HASH`, TTL `120s`): Latest `lat`, `lng`, `updated_at` for fast SSE ETA calculation.

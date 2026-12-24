@@ -1,6 +1,7 @@
 # 11 - Walkthrough Questions & Answers
 
 > **Purpose**: Living interview and evaluation walkthrough log. Every time a feature or module is implemented, this file MUST be updated with:
+>
 > 1. **What was built & Why** (concrete file/symbol references and design rationale).
 > 2. **Walkthrough Questions & Answers** covering edge cases, concurrency, scaling, and trade-offs.
 
@@ -9,6 +10,7 @@
 ## Mandatory Brief Walkthrough Questions (Tracked Across Implementation)
 
 ### Q1. How do you prevent double assignment (and over-capacity assignment)?
+
 - **Status**: Implemented in Commit 6 (`src/modules/dispatch/dispatch.service.ts`, `migrations/001_initial_schema.sql`).
 - **Answer**:
   - **1. Offer-time concurrency control (`dispatchOrderToNearestRider`)**: Inside a PostgreSQL transaction, the worker locks the order (`FOR UPDATE`), filters nearby online riders using `SELECT ... FROM riders ... AND (r.active_orders + pending_cnt) < r.capacity FOR UPDATE OF r SKIP LOCKED`, and prevents duplicate pending offers with `uq_dispatch_offers_pending_order_rider`.
@@ -18,12 +20,14 @@
     - `UPDATE dispatch_offers SET status = 'ACCEPTED' ...` backed by PostgreSQL partial unique index `UNIQUE (order_id) WHERE status = 'ACCEPTED'`, and cancels sibling `PENDING` offers.
 
 ### Q2. What happens when a rider accepts after the 30-second timeout?
+
 - **Status**: Implemented in Commit 6 (`src/modules/dispatch/dispatch.service.ts`, `src/modules/dispatch/dispatch.worker.ts`).
 - **Answer**:
   - When an offer is created, BullMQ schedules a delayed `offer-timeout` job (`OFFER_TIMEOUT_SECONDS * 1000` ms = 30s). When it fires, `handleOfferTimeout` atomically runs `UPDATE dispatch_offers SET status = 'EXPIRED' WHERE id = $1 AND status = 'PENDING'` and re-enqueues `dispatch-order` if the order is still `READY` and unassigned, cascading to the next nearest eligible rider.
-  - If the original rider calls `POST /api/riders/:id/offers/:offerId/accept` after 30s — even in the millisecond before the worker job runs — `acceptDispatchOffer` detects `offer.status === 'EXPIRED'` or `expires_at <= Date.now()`, commits the `'EXPIRED'` status and `DISPATCH_OFFER_EXPIRED` event inside the transaction, and then throws `409 OFFER_EXPIRED` *after* the transaction commits so the expired state persists without touching `orders` or `riders`.
+  - If the original rider calls `POST /api/riders/:id/offers/:offerId/accept` after 30s — even in the millisecond before the worker job runs — `acceptDispatchOffer` detects `offer.status === 'EXPIRED'` or `expires_at <= Date.now()`, commits the `'EXPIRED'` status and `DISPATCH_OFFER_EXPIRED` event inside the transaction, and then throws `409 OFFER_EXPIRED` _after_ the transaction commits so the expired state persists without touching `orders` or `riders`.
 
 ### Q3. How do rider location writes scale (every 5 seconds)?
+
 - **Status**: Implemented in Commit 5 (`src/modules/riders/riders.location.ts`).
 - **Answer**:
   - 5s GPS pings **never write to PostgreSQL**. `POST /api/riders/:id/location` executes a single batched **Redis pipeline** (`recordRiderLocation`):
@@ -38,12 +42,14 @@
 ## Feature Implementation Log (Updated After Every Commit)
 
 ### Commit 1: Project Initialization & AI Context Engineering
+
 - **What was built**: Modular monolith architecture blueprint, persistent `project-context/` (`00`–`11`), root `AGENTS.md`, TypeScript/Fastify/Vitest/ESLint/Prettier config, `.env.example`, `.gitignore`, `Dockerfile`, and `docker-compose.yml`.
 - **Why**: Establishes strict module boundaries, single-process/worker separation, and cross-session AI memory before writing application code, preventing premature coupling or ad-hoc architectural drift.
 - **Q: Why use a single repo with two entrypoints (`server.ts` and `worker.ts`) instead of microservices?**
   - **A**: Microservices add network hops, distributed transactions, and deployment friction on a 4-day build. Two entrypoints in one modular monolith satisfy the async queue requirement cleanly while sharing domain types, DB migrations, and Redis configuration.
 
 ### Commit 2: Database Schema, Shared Core, Auth/RBAC, OpenAPI `/docs` & `/api/eval/actors`
+
 - **What was built**:
   - `migrations/001_initial_schema.sql` and `scripts/migrate.ts`: PostgreSQL DDL for `users`, `restaurants`, `riders`, `orders`, `idempotency_keys`, `payment_events`, `dispatch_offers` (with partial unique index `uq_dispatch_offers_accepted_order`), and `order_events`.
   - `src/config/env.ts`: Fail-fast Zod environment validation.
@@ -57,6 +63,7 @@
   - **A**: Even if application code or Redis ever experiences a race or retry edge case, the database engine itself physically prevents a second accepted offer for the same order or an over-capacity rider from ever committing.
 
 ### Commit 3: Orders Module, State Machine & Idempotency (`M2`)
+
 - **What was built**:
   - `src/modules/orders/orders.state-machine.ts`: Declarative transition table (`PLACED -> ACCEPTED -> READY -> PICKED_UP -> DELIVERED`, plus `CANCELLED`), role & ownership guards, payment gate (`ACCEPTED` requires `payment_status === 'SUCCEEDED'`), and rider gate (`PICKED_UP` requires `rider_id !== null`).
   - `src/modules/orders/orders.service.ts`: Idempotent `createOrderIdempotent` using PostgreSQL `pg_advisory_xact_lock(hashtext(actorId:key))` + `idempotency_keys` table; transactional `transitionOrderStatus` using `SELECT ... FOR UPDATE`; automatic `riders.active_orders` decrement on `DELIVERED`/`CANCELLED`; and decoupled `OrderServiceHooks.onOrderReady` callback.
@@ -68,6 +75,7 @@
   - **A**: Keeping `orders` decoupled from `dispatch` preserves modular boundaries and guarantees dispatch is queued asynchronously via BullMQ in `src/worker.ts` rather than inside the HTTP request lifecycle.
 
 ### Commit 4: Signed Payment Webhook & Idempotent Order Acceptance (`M6`)
+
 - **What was built**:
   - `src/modules/payments/payments.routes.ts`: Scoped custom JSON content parser inside `/api/payments` preserving exact `rawBody` bytes before JSON parsing.
   - `src/modules/payments/payments.signature.ts`: Parses `X-Signature: t=<unix seconds>,v1=<hex>`, enforces `PAYMENT_WEBHOOK_TOLERANCE_SECONDS` replay window, and compares `HMAC-SHA256(secret, "<t>.<rawBody>")` using `crypto.timingSafeEqual`.
@@ -77,6 +85,7 @@
   - **A**: Three layers: (1) constant-time `timingSafeEqual` over `HMAC-SHA256(PAYMENT_WEBHOOK_SECRET, "<t>.<rawBody>")` rejects any forged or modified payload (`401`); (2) rejecting timestamps outside `±300s` (`WEBHOOK_TIMESTAMP_EXPIRED`) blocks old captured signatures from being replayed; (3) `payment_events.event_id` primary key + `ON CONFLICT DO NOTHING` ensures duplicate deliveries within the window are acknowledged idempotently without double-processing or regressing order status.
 
 ### Commit 5: High-Frequency Rider Location Store & 60s Offline Detection (`M3`)
+
 - **What was built**:
   - `src/modules/riders/riders.location.ts`: `recordRiderLocation` (single-roundtrip Redis pipeline), `getRiderLocation`, `pruneOfflineRiders`, and `findNearbyOnlineRiders` (`GEOSEARCH` + batch `ZMSCORE` 60s cutoff + lazy stale pruning).
   - `src/modules/riders/riders.routes.ts`: `POST /api/riders/:id/location` and `GET /api/riders/:id/location` with JWT RBAC (`rider` self-only or `admin`), plus `onRiderLocationUpdated` hook for Day 4 live tracking.
@@ -85,6 +94,7 @@
   - **A**: Redis `GEO` stores all members in a single sorted set (`riders:geo`), so individual geo members cannot have native per-member Redis TTLs. Pairing `riders:geo` with `riders:last_seen` (scored by millisecond timestamp) allows checking 50 geo candidates in one `ZMSCORE` call and range-pruning all stale riders in `O(log N + M)`.
 
 ### Commit 6: BullMQ Async Dispatch Worker, 30s Timeout Cascade & Atomic Acceptance (`M4`)
+
 - **What was built**:
   - `src/modules/dispatch/dispatch.queue.ts`: BullMQ `tomato:dispatch` producer (`dispatch-order` and delayed `offer-timeout`).
   - `src/modules/dispatch/dispatch.worker.ts` & `src/worker.ts`: Separate worker process (`concurrency: 10`) + 15s offline rider pruning sweep.
@@ -95,6 +105,7 @@
   - **A**: Offering every parallel order to the exact same nearest rider causes 299 orders to sit idle waiting 30s for timeout cascades. Accounting for `(active_orders + pending_offers) < capacity` with `SKIP LOCKED` spreads concurrent offers immediately across distinct nearby riders without blocking parallel workers.
 
 ### Commit 7: SSE Live Tracking & Dynamic ETA (`M5`)
+
 - **What was built**:
   - `src/modules/tracking/tracking.eta.ts`: `haversineDistanceKm` and stage-aware `computeOrderEtaSeconds` (accounting for prep stage, rider-to-restaurant pickup leg, and rider-to-customer drop-off leg).
   - `src/modules/tracking/tracking.service.ts`: `getOrderTrackingSnapshot`, `publishOrderTrackingUpdate`, and `publishTrackingForRiderMovement` pushing JSON frames to Redis Pub/Sub channel `order:track:{orderId}`.
@@ -104,6 +115,7 @@
   - **A**: Every 5s ping updates Redis first (`GEOADD`/`ZADD`/`HSET`). `publishTrackingForRiderMovement` then runs a single indexed lookup on `orders (rider_id, status)` (`idx_orders_rider_status`); if the rider has no active `READY`/`PICKED_UP` orders, zero tracking events are published, and if they do, updated Haversine ETAs are pipelined straight to `order:track:{orderId}` via Redis Pub/Sub.
 
 ### Commit 8: Grounded Gemini AI Support & Ops Delay Classifier (`M7`)
+
 - **What was built**:
   - `src/modules/support/support.classifier.ts`: Deterministic `classifyOrderDelay` inspecting order status, payment status, rider online heartbeat, expired/pending offer counts, and elapsed timestamps.
   - `src/modules/support/support.tools.ts`: Read-only tools (`get_order_status`, `get_dispatch_history`, `get_rider_location_and_eta`, `classify_delay_reason`, `get_latest_customer_order`) enforcing JWT ownership.
@@ -113,6 +125,7 @@
   - **A**: The LLM has zero direct knowledge of any order until it invokes our read-only tools (`get_order_status`, `get_dispatch_history`, `get_rider_location_and_eta`, `classify_delay_reason`), which verify actor ownership and read live PostgreSQL/Redis state. The endpoint also returns authoritative `status`, `eta_seconds`, `delay_reason`, and `tool_calls` directly from tool outputs, and uses a deterministic grounded fallback if the external API fails.
 
 ### Commit 9: Env-Toggleable Redis Rate Limiting (Bonus) & Root Info Route
+
 - **What was built**:
   - `src/config/env.ts` & `.env.example`: Added `RATE_LIMIT_ENABLED` (toggleable boolean), `RATE_LIMIT_MAX` (`300`), and `RATE_LIMIT_WINDOW_MS` (`60000`).
   - `src/shared/http/app.ts`: Registered `@fastify/rate-limit` backed by Redis (`tomato:ratelimit:` namespace) when enabled, keyed by authenticated JWT `actor.id` (falling back to IP), exempting `/`, `/health`, `/docs`, `/api/eval`, and `/api/payments/webhook`, and returning `429 RATE_LIMIT_EXCEEDED` via `AppError`. Also added `GET /` for clean live incognito checks.
@@ -121,14 +134,16 @@
   - **A**: Every authenticated rider, customer, and restaurant gets its own `actor:{id}` bucket (`300 req/min`, whereas 5s rider GPS pings are only `12 req/min`), `/api/eval` and `/api/payments/webhook` are allow-listed, and `RATE_LIMIT_ENABLED` can also be toggled via `.env`.
 
 ### Commit 10: Integration & Dispatch Race Tests (`G1`) + Concurrency Fixes
+
 - **What was built**:
   - `tests/integration/dispatch-races.integration.test.ts`: Real PostgreSQL + Redis + BullMQ integration suite verifying 10-way idempotency races, 10-way same-offer accept races, real BullMQ timeout cascade + `409 OFFER_EXPIRED` late accept, 60s offline exclusion, and 15 parallel `READY` orders across 10 riders.
   - `src/modules/dispatch/dispatch.queue.ts` & `dispatch.service.ts`: Fixed BullMQ `jobId` format (`offer-timeout_${offerId}`) and changed candidate locking to `LIMIT 1 FOR UPDATE OF r SKIP LOCKED` over `UNNEST($1::uuid[]) WITH ORDINALITY`.
 - **Why**: Unit tests mock DB/Redis and couldn't expose BullMQ's disallowed colon in `jobId` or multi-row lock starvation under parallel workers.
 - **Q: What lock contention bug happened when locking all candidate riders with `FOR UPDATE OF r SKIP LOCKED` without `LIMIT 1`, and how was it fixed?**
-  - **A**: Locking the entire result set of 10–50 nearby riders caused Worker 1 to hold row locks on *all* riders even though it only needed 1, making Workers 2–10 skip every rider and transiently fail with `NO_ELIGIBLE_RIDER_CAPACITY`. Switching to `UNNEST($1::uuid[]) WITH ORDINALITY` + `ORDER BY (r.id = ANY($2::uuid[])) ASC, cand.dist_rank ASC LIMIT 1 FOR UPDATE OF r SKIP LOCKED` locks only a single selected rider row per transaction so all parallel workers assign concurrently in ~1.4s.
+  - **A**: Locking the entire result set of 10–50 nearby riders caused Worker 1 to hold row locks on _all_ riders even though it only needed 1, making Workers 2–10 skip every rider and transiently fail with `NO_ELIGIBLE_RIDER_CAPACITY`. Switching to `UNNEST($1::uuid[]) WITH ORDINALITY` + `ORDER BY (r.id = ANY($2::uuid[])) ASC, cand.dist_rank ASC LIMIT 1 FOR UPDATE OF r SKIP LOCKED` locks only a single selected rider row per transaction so all parallel workers assign concurrently in ~1.4s.
 
 ### Commit 11: Load Simulator (`G2`) & 300-Order / 100-Rider Benchmark
+
 - **What was built**:
   - `scripts/simulate.ts` (`npm run sim`): Seeds 100 riders (`capacity=2`), restaurants, and customers via `POST /api/eval/actors`, streams continuous moving-rider GPS updates, executes full order placement + HMAC payment webhook + `READY` + dispatch offer accept + `PICKED_UP` -> `DELIVERED` across 200–300 concurrent orders, and asserts zero double assignments or capacity violations against PostgreSQL.
 - **Why**: Proves end-to-end throughput and invariant safety under realistic burst load with live HTTP, PostgreSQL, Redis GEO, BullMQ, SSE Pub/Sub, and active rate limiting (`RATE_LIMIT_ENABLED=true`).
@@ -136,6 +151,7 @@
   - **A**: `300 / 300` orders delivered in `4,984 ms` (`60.19 orders/sec`, well inside the 2-minute target) with `0` double assignments, `0` capacity violations, and `0` rate-limit errors.
 
 ### Commit 12: Production Deployment Hardening & Submission Documentation
+
 - **What was built**:
   - `src/shared/db/migrate.ts` & `src/server.ts`: Extracted production-safe migration runner (`AUTO_MIGRATE=true`) and optional embedded BullMQ worker (`ENABLE_EMBEDDED_WORKER=true`) so the exact same Docker image runs either as separate API + Worker containers (`docker-compose.yml`) or a single Render Web Service.
   - `ARCHITECTURE.md` & `README.md`: Added Mermaid system diagram, data model, trade-offs, test actor curl instructions, feature status table, exact tool/SSE documentation, and AI usage log.
@@ -144,10 +160,22 @@
   - **A**: By default (`ENABLE_EMBEDDED_WORKER=false`), `dist/server.js` only enqueues BullMQ jobs while `dist/worker.js` consumes them separately. Setting `ENABLE_EMBEDDED_WORKER=true` and `AUTO_MIGRATE=true` lets one container apply SQL migrations on boot and run both HTTP/SSE and the BullMQ dispatch worker while still communicating strictly through the Redis queue (never inside HTTP handlers).
 
 ### Post-Review Hardening: Dispatch Recovery, EXPIRED Persistence & SSE Privacy
+
 - **What was built**:
   - `src/modules/dispatch/dispatch.service.ts` & `dispatch.worker.ts`: Added `sweepUnassignedReadyOrders` (15s worker sweep) + capped exponential backoff, and fixed `acceptDispatchOffer` to commit `EXPIRED` + `DISPATCH_OFFER_EXPIRED` before throwing `409 OFFER_EXPIRED`.
-  - `src/modules/tracking/tracking.service.ts` & `tracking.routes.ts`: Redacted `rider_location` after `DELIVERED`/`CANCELLED`, subscribed to Redis Pub/Sub *before* snapshot read (buffering mid-read messages), and supported optional `?token=` query auth for `EventSource`.
+  - `src/modules/tracking/tracking.service.ts` & `tracking.routes.ts`: Redacted `rider_location` after `DELIVERED`/`CANCELLED`, subscribed to Redis Pub/Sub _before_ snapshot read (buffering mid-read messages), and supported optional `?token=` query auth for `EventSource`.
   - `docker-compose.yml`, `src/modules/support/support.service.ts`, `scripts/simulate.ts`, `tsconfig.typecheck.json`: Enabled `AUTO_MIGRATE=true` on `api` container, changed `/ops/delays` to `ORDER BY created_at ASC`, guarded simulator `TRUNCATE`, and expanded `typecheck` across `src/`, `tests/`, and `scripts/`.
 - **Why**: Fixes real edge-case bugs identified during code review (rollback undoing late-accept `EXPIRED` writes, burst retry exhaustion stranding orders, post-delivery rider GPS exposure, and SSE snapshot race).
 - **Q: Why commit the `EXPIRED` status before throwing `409 OFFER_EXPIRED` in `acceptDispatchOffer`?**
   - **A**: Throwing inside `withTransaction` issues a PostgreSQL `ROLLBACK`, which previously wiped out the `UPDATE dispatch_offers SET status = 'EXPIRED'`. Returning `{ outcome: 'EXPIRED' }` so `withTransaction` commits first — and throwing `AppError(409, 'OFFER_EXPIRED')` right after — preserves row locking during the update while persisting `EXPIRED` and `DISPATCH_OFFER_EXPIRED` atomically.
+
+### P0 + P1 + Login Hardening: Reliability, Scaling, Money Validation & Auth
+
+- **What was built**:
+  - `src/modules/auth/*`, `migrations/002_auth_credentials.sql`, `src/shared/auth/password.ts`, `scripts/seed.ts`: Added `POST /api/auth/register`, `POST /api/auth/login`, `GET /api/auth/me` with `scryptSync` + `timingSafeEqual` and demo user seeding (`admin@tomato.local`, etc.).
+  - `src/modules/dispatch/*` & `src/modules/riders/riders.location.ts`: Removed the 50-rider `GEOSEARCH` cap (`limit: 2000`), upgraded the 5s sweeper to expire overdue `PENDING` offers and recover orphaned `READY` orders, used PostgreSQL `NOW()` for expiry comparison, and caught enqueue errors on `READY` cleanly.
+  - `src/modules/payments/payments.service.ts` & `src/modules/orders/orders.state-machine.ts`: Added `PAYMENT_AMOUNT_MISMATCH` (`400`) check and idempotent restaurant `ACCEPTED` (`200`) after payment webhook.
+  - `src/modules/tracking/*` & `src/modules/support/support.service.ts`: Built shared `TrackingHub` single-subscriber SSE multiplexer, added `rider:idle:{id}` caching to skip Postgres on idle 5s GPS pings, and added an 8s Gemini timeout + status-contradiction guard.
+- **Why**: Closed every real reliability and scale gap exposed by load/capacity audits (60-rider cutoff, 5s delivery saturation, underpayment, post-webhook `ACCEPTED`, idle ping DB hits, per-viewer SSE sockets, and missing admin login).
+- **Q: How does SSE tracking scale without opening one Redis connection per customer?**
+  - **A**: `createTrackingHub` maintains a single shared `redis.duplicate()` subscriber per API server instance with reference-counted channel listeners (`Map<channel, Set<listener>>`), subscribing on the first viewer for an order and unsubscribing when the last viewer disconnects.

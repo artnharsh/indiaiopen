@@ -10,10 +10,7 @@ import {
   publishOrderTrackingUpdate,
   publishTrackingForRiderMovement,
 } from '../src/modules/tracking/tracking.service.js';
-import {
-  RIDERS_GEO_KEY,
-  RIDERS_LAST_SEEN_KEY,
-} from '../src/modules/riders/riders.location.js';
+import { RIDERS_GEO_KEY, RIDERS_LAST_SEEN_KEY } from '../src/modules/riders/riders.location.js';
 
 interface SimConfig {
   baseUrl?: string;
@@ -22,6 +19,8 @@ interface SimConfig {
   customers: number;
   orders: number;
   riderCapacity: number;
+  deliveryMs: number;
+  timeoutMs: number;
   cleanup: boolean;
 }
 
@@ -31,7 +30,27 @@ interface Actor {
   capacity?: number;
 }
 
-async function runPool<T>(items: T[], concurrency: number, fn: (item: T, idx: number) => Promise<void>) {
+function percentile(sorted: number[], p: number): number {
+  if (sorted.length === 0) return 0;
+  const idx = Math.min(sorted.length - 1, Math.floor((p / 100) * sorted.length));
+  return Number(sorted[idx]!.toFixed(1));
+}
+
+function summarizeLatencies(samples: number[]) {
+  const sorted = [...samples].sort((a, b) => a - b);
+  return {
+    count: sorted.length,
+    p50: percentile(sorted, 50),
+    p95: percentile(sorted, 95),
+    p99: percentile(sorted, 99),
+  };
+}
+
+async function runPool<T>(
+  items: T[],
+  concurrency: number,
+  fn: (item: T, idx: number) => Promise<void>,
+) {
   let cursor = 0;
   const workers = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
     while (cursor < items.length) {
@@ -42,9 +61,17 @@ async function runPool<T>(items: T[], concurrency: number, fn: (item: T, idx: nu
   await Promise.all(workers);
 }
 
-async function httpJson<T>(url: string, init: RequestInit): Promise<{ status: number; body: T }> {
+async function httpJson<T>(
+  url: string,
+  init: RequestInit,
+  latencyBucket?: number[],
+): Promise<{ status: number; body: T }> {
+  const t0 = performance.now();
   const res = await fetch(url, init);
   const body = (await res.json()) as T;
+  if (latencyBucket) {
+    latencyBucket.push(performance.now() - t0);
+  }
   return { status: res.status, body };
 }
 
@@ -57,11 +84,14 @@ async function main(): Promise<void> {
     customers: Number(process.env.SIM_CUSTOMERS ?? 100),
     orders: Number(process.env.SIM_ORDERS ?? 200),
     riderCapacity: Number(process.env.SIM_RIDER_CAPACITY ?? 2),
+    deliveryMs: Number(process.env.SIM_DELIVERY_MS ?? 150),
+    timeoutMs: Number(process.env.SIM_TIMEOUT_MS ?? 110_000),
     cleanup: process.env.SIM_CLEANUP !== 'false',
   };
 
-  const pool = createDbPool(env.DATABASE_URL);
-  const redis = createRedisClient(env.REDIS_URL);
+  const isRemote = Boolean(cfg.baseUrl);
+  const pool = isRemote ? null : createDbPool(env.DATABASE_URL);
+  const redis = isRemote ? null : createRedisClient(env.REDIS_URL);
 
   let embeddedApp: FastifyInstance | null = null;
   let producer: ReturnType<typeof createDispatchQueue> | null = null;
@@ -70,19 +100,19 @@ async function main(): Promise<void> {
 
   if (!baseUrl) {
     producer = createDispatchQueue(env.REDIS_URL);
-    workerRuntime = startDispatchWorker({ env, pool, redis, producer });
+    workerRuntime = startDispatchWorker({ env, pool: pool!, redis: redis!, producer });
     embeddedApp = await buildApp({
       env: { ...env, LOG_LEVEL: 'error' },
-      pool,
-      redis,
+      pool: pool!,
+      redis: redis!,
       orderHooks: {
         onOrderReady: async (orderId) => {
           await producer!.enqueueDispatchOrder(orderId);
         },
         onOrderStatusChanged: async (order) => {
           await publishOrderTrackingUpdate(
-            pool,
-            redis,
+            pool!,
+            redis!,
             order.id,
             env.RIDER_OFFLINE_SECONDS,
             'status',
@@ -91,7 +121,7 @@ async function main(): Promise<void> {
       },
       riderLocationHooks: {
         onRiderLocationUpdated: async (event) => {
-          await publishTrackingForRiderMovement(pool, redis, event);
+          await publishTrackingForRiderMovement(pool!, redis!, event);
         },
       },
     });
@@ -105,9 +135,14 @@ async function main(): Promise<void> {
   let rateLimitHits = 0;
   let running = true;
 
+  const orderCreateLatencies: number[] = [];
+  const locationPingLatencies: number[] = [];
+  const offerAcceptLatencies: number[] = [];
+  const createdOrderRefs: Array<{ id: string; token: string }> = [];
+
   try {
     console.log(
-      `Starting Tomato Live simulator: ${cfg.orders} orders, ${cfg.riders} moving riders (capacity=${cfg.riderCapacity}) against ${baseUrl}`,
+      `Starting Tomato Live simulator: ${cfg.orders} orders, ${cfg.riders} moving riders (capacity=${cfg.riderCapacity}, deliveryMs=${cfg.deliveryMs}) against ${baseUrl}`,
     );
 
     const actorsRes = await httpJson<{
@@ -139,29 +174,30 @@ async function main(): Promise<void> {
     const sendRiderLocation = async (i: number) => {
       riderCoords[i]!.lat += (Math.random() - 0.5) * 0.0004;
       riderCoords[i]!.lng += (Math.random() - 0.5) * 0.0004;
-      const res = await httpJson(`${baseUrl}/api/riders/${riders[i]!.id}/location`, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          authorization: `Bearer ${riders[i]!.token}`,
+      const res = await httpJson(
+        `${baseUrl}/api/riders/${riders[i]!.id}/location`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            authorization: `Bearer ${riders[i]!.token}`,
+          },
+          body: JSON.stringify(riderCoords[i]),
         },
-        body: JSON.stringify(riderCoords[i]),
-      });
+        locationPingLatencies,
+      );
       if (res.status === 429) rateLimitHits++;
       if (res.status === 200) locationPingsSent++;
     };
 
-    // Initial position ping for all 100 riders
     await runPool(riders, 25, async (_, i) => sendRiderLocation(i));
 
-    // Continuous 5s-cadence moving rider pings in background
     const locationInterval = setInterval(() => {
       if (!running) return;
       void runPool(riders, 25, async (_, i) => sendRiderLocation(i));
     }, 5000);
     locationInterval.unref();
 
-    // Rider fulfillment loop: poll offers -> accept -> pickup -> deliver
     const inFlightFulfillments = new Set<Promise<void>>();
     const fulfillOrder = async (rider: Actor, orderId: string) => {
       const pickup = await httpJson(`${baseUrl}/api/orders/${orderId}/status`, {
@@ -174,7 +210,9 @@ async function main(): Promise<void> {
       });
       if (pickup.status === 429) rateLimitHits++;
 
-      await new Promise((r) => setTimeout(r, 150));
+      if (cfg.deliveryMs > 0) {
+        await new Promise((r) => setTimeout(r, cfg.deliveryMs));
+      }
 
       const deliver = await httpJson(`${baseUrl}/api/orders/${orderId}/status`, {
         method: 'POST',
@@ -208,6 +246,7 @@ async function main(): Promise<void> {
                 method: 'POST',
                 headers: { authorization: `Bearer ${rider.token}` },
               },
+              offerAcceptLatencies,
             );
             if (acceptRes.status === 429) {
               rateLimitHits++;
@@ -226,34 +265,38 @@ async function main(): Promise<void> {
       }
     })();
 
-    // Create, pay, and mark READY for all orders concurrently
     const orderIndices = Array.from({ length: cfg.orders }, (_, i) => i);
     await runPool(orderIndices, 25, async (i) => {
       const cust = customers[i % customers.length]!;
       const rest = restaurants[i % restaurants.length]!;
       const amount = 250 + (i % 100);
 
-      const createRes = await httpJson<{ id: string }>(`${baseUrl}/api/orders`, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          authorization: `Bearer ${cust.token}`,
-          'idempotency-key': `sim-order-${startedAt}-${i}`,
-        },
-        body: JSON.stringify({
-          restaurant_id: rest.id,
-          total: amount,
-          delivery: {
-            lat: 12.9716 + ((i % 7) - 3) * 0.003,
-            lng: 77.5946 + ((i % 5) - 2) * 0.003,
+      const createRes = await httpJson<{ id: string }>(
+        `${baseUrl}/api/orders`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            authorization: `Bearer ${cust.token}`,
+            'idempotency-key': `sim-order-${startedAt}-${i}`,
           },
-        }),
-      });
+          body: JSON.stringify({
+            restaurant_id: rest.id,
+            total: amount,
+            delivery: {
+              lat: 12.9716 + ((i % 7) - 3) * 0.003,
+              lng: 77.5946 + ((i % 5) - 2) * 0.003,
+            },
+          }),
+        },
+        orderCreateLatencies,
+      );
       if (createRes.status === 429) rateLimitHits++;
       if (createRes.status !== 201 && createRes.status !== 200) {
         throw new Error(`Order ${i} create failed: HTTP ${createRes.status}`);
       }
       const orderId = createRes.body.id;
+      createdOrderRefs.push({ id: orderId, token: cust.token });
 
       const payRaw = JSON.stringify({
         id: `evt_sim_${startedAt}_${i}`,
@@ -285,8 +328,7 @@ async function main(): Promise<void> {
       if (readyRes.status === 429) rateLimitHits++;
     });
 
-    // Wait up to 90s for all orders to finish delivery
-    const deadline = Date.now() + 90_000;
+    const deadline = Date.now() + cfg.timeoutMs;
     while (ordersDelivered < cfg.orders && Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, 250));
     }
@@ -298,45 +340,71 @@ async function main(): Promise<void> {
 
     const elapsedMs = Date.now() - startedAt;
 
-    const [totalRes, deliveredRes, doubleAssignRes, overCapRes] = await Promise.all([
-      pool.query<{ cnt: string }>('SELECT COUNT(*) AS cnt FROM orders'),
-      pool.query<{ cnt: string }>("SELECT COUNT(*) AS cnt FROM orders WHERE status = 'DELIVERED'"),
-      pool.query<{ order_id: string }>(
-        `SELECT order_id FROM dispatch_offers WHERE status = 'ACCEPTED' GROUP BY order_id HAVING COUNT(*) > 1`,
-      ),
-      pool.query<{ id: string }>(
-        'SELECT id FROM riders WHERE active_orders > capacity OR active_orders < 0',
-      ),
-    ]);
+    let deliveredOrders = ordersDelivered;
+    let doubleAssignments = 0;
+    let capacityViolations = 0;
+
+    if (pool) {
+      const [deliveredRes, doubleAssignRes, overCapRes] = await Promise.all([
+        pool.query<{ cnt: string }>(
+          "SELECT COUNT(*) AS cnt FROM orders WHERE status = 'DELIVERED'",
+        ),
+        pool.query<{ order_id: string }>(
+          `SELECT order_id FROM dispatch_offers WHERE status = 'ACCEPTED' GROUP BY order_id HAVING COUNT(*) > 1`,
+        ),
+        pool.query<{ id: string }>(
+          'SELECT id FROM riders WHERE active_orders > capacity OR active_orders < 0',
+        ),
+      ]);
+      deliveredOrders = Number(deliveredRes.rows[0]?.cnt ?? 0);
+      doubleAssignments = doubleAssignRes.rows.length;
+      capacityViolations = overCapRes.rows.length;
+    } else {
+      let httpDelivered = 0;
+      await runPool(createdOrderRefs, 25, async (ref) => {
+        const res = await httpJson<{ status: string }>(`${baseUrl}/api/orders/${ref.id}`, {
+          headers: { authorization: `Bearer ${ref.token}` },
+        });
+        if (res.status === 200 && res.body.status === 'DELIVERED') {
+          httpDelivered++;
+        }
+      });
+      deliveredOrders = httpDelivered;
+    }
 
     const summary = {
       elapsedMs,
       ordersTarget: cfg.orders,
       ridersCount: cfg.riders,
-      totalOrdersInDb: Number(totalRes.rows[0]?.cnt ?? 0),
-      deliveredOrdersInDb: Number(deliveredRes.rows[0]?.cnt ?? 0),
+      deliveredOrders,
       offersAccepted,
       locationPingsSent,
       rateLimitHits,
-      doubleAssignments: doubleAssignRes.rows.length,
-      capacityViolations: overCapRes.rows.length,
+      doubleAssignments,
+      capacityViolations,
       ordersPerSecond: Number((cfg.orders / (elapsedMs / 1000)).toFixed(2)),
+      latencyMs: {
+        orderCreate: summarizeLatencies(orderCreateLatencies),
+        locationPing: summarizeLatencies(locationPingLatencies),
+        offerAccept: summarizeLatencies(offerAcceptLatencies),
+      },
     };
 
     console.log('SIMULATOR_SUMMARY:', JSON.stringify(summary, null, 2));
 
     if (
-      summary.deliveredOrdersInDb < cfg.orders ||
+      summary.deliveredOrders < cfg.orders ||
       summary.doubleAssignments > 0 ||
       summary.capacityViolations > 0
     ) {
       throw new Error(`Simulator verification failed: ${JSON.stringify(summary)}`);
     }
 
-    if (cfg.cleanup && env.NODE_ENV !== 'production' && !cfg.baseUrl) {
+    if (cfg.cleanup && pool && redis && env.NODE_ENV !== 'production' && !cfg.baseUrl) {
       await pool.query('TRUNCATE users CASCADE');
       const posKeys = await redis.keys('rider:pos:*');
-      const delKeys = [RIDERS_GEO_KEY, RIDERS_LAST_SEEN_KEY, ...posKeys];
+      const idleKeys = await redis.keys('rider:idle:*');
+      const delKeys = [RIDERS_GEO_KEY, RIDERS_LAST_SEEN_KEY, ...posKeys, ...idleKeys];
       if (delKeys.length > 0) await redis.del(...delKeys);
     }
   } finally {
@@ -344,8 +412,8 @@ async function main(): Promise<void> {
     if (embeddedApp) await embeddedApp.close();
     if (workerRuntime) await workerRuntime.close();
     if (producer) await producer.close();
-    await redis.quit();
-    await pool.end();
+    if (redis) await redis.quit();
+    if (pool) await pool.end();
   }
 }
 

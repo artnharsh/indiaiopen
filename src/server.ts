@@ -4,6 +4,7 @@ import { runDatabaseMigrations } from './shared/db/migrate.js';
 import { createRedisClient } from './shared/redis/client.js';
 import { buildApp } from './shared/http/app.js';
 import { createDispatchQueue } from './modules/dispatch/dispatch.queue.js';
+import { seedDemoUsers } from './modules/auth/auth.service.js';
 import {
   startDispatchWorker,
   type DispatchWorkerRuntime,
@@ -20,6 +21,9 @@ async function main(): Promise<void> {
   }
 
   const pool = createDbPool(env.DATABASE_URL);
+  if (env.SEED_DEMO_USERS) {
+    await seedDemoUsers(pool, env);
+  }
   const redis = createRedisClient(env.REDIS_URL);
   const dispatchQueue = createDispatchQueue(env.REDIS_URL);
 

@@ -7,6 +7,7 @@ This repository (`Tomato Live`) uses a persistent context system in `project-con
 ## Mandatory Workflow
 
 ### Before Every Task
+
 1. Read `AGENTS.md`.
 2. Read the project overview (`project-context/00-PROJECT-OVERVIEW.md`).
 3. Check the current development status (`project-context/06-DEVELOPMENT-STATUS.md`) and task tracker (`project-context/07-TASK-TRACKER.md`).
@@ -15,6 +16,7 @@ This repository (`Tomato Live`) uses a persistent context system in `project-con
 6. Identify reusable existing implementations in `src/shared/` and `src/modules/`.
 
 ### During Development
+
 1. Follow the established architecture (modular monolith `src/modules/*` + decoupled `src/worker.ts`; **never** run dispatch matching inside HTTP handlers).
 2. Never duplicate existing functionality — reuse helpers in `src/shared/`.
 3. Avoid unnecessary files and folders.
@@ -30,6 +32,7 @@ This repository (`Tomato Live`) uses a persistent context system in `project-con
 10. Prefer simple, maintainable solutions over unnecessary complexity.
 
 ### After Every Task
+
 1. Review all modified files.
 2. Remove unused imports and dead code.
 3. Run relevant tests, linting, formatting, and typecheck/build checks (`npm run typecheck`, `npm run lint`, `npm test`).
@@ -38,12 +41,13 @@ This repository (`Tomato Live`) uses a persistent context system in `project-con
 6. Record any important architectural decisions in `project-context/08-ARCHITECTURAL-DECISIONS.md` (and schema/API updates in `04`/`05` if applicable).
 7. Document unresolved issues or risks in `project-context/09-KNOWN-ISSUES.md`.
 8. Update `project-context/10-NEXT-STEPS.md`.
-9. Update `project-context/11-WALKTHROUGH-QA.md` with *what was built, why, and walkthrough Q&A* for the implemented feature.
+9. Update `project-context/11-WALKTHROUGH-QA.md` with _what was built, why, and walkthrough Q&A_ for the implemented feature.
 10. Provide a concise summary of created, modified, and deleted files, and **stop at the logical commit checkpoint** so changes are committed incrementally (commit-by-commit workflow across Days 1–5).
 
 ---
 
 ## Project-Specific Guardrails
+
 - **Exact Eval Contracts**: Do not alter the request/response schemas or routes for:
   - `POST /api/eval/actors` (gated by `ENABLE_EVAL_HOOKS`)
   - `GET /api/riders/:id/offers`

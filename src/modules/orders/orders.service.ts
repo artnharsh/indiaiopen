@@ -236,17 +236,19 @@ export async function transitionOrderStatus(
   hooks: OrderServiceHooks = {},
 ): Promise<OrderRecord> {
   const updatedOrder = await withTransaction(pool, async (client) => {
-    const res = await client.query<RawOrderRow>(
-      `SELECT * FROM orders WHERE id = $1 FOR UPDATE`,
-      [orderId],
-    );
+    const res = await client.query<RawOrderRow>(`SELECT * FROM orders WHERE id = $1 FOR UPDATE`, [
+      orderId,
+    ]);
     const row = res.rows[0];
     if (!row) {
       throw new AppError(404, 'ORDER_NOT_FOUND', 'Order not found');
     }
 
     const currentOrder = mapOrderRow(row);
-    validateStatusTransition(currentOrder, nextStatus, actor);
+    const outcome = validateStatusTransition(currentOrder, nextStatus, actor);
+    if (outcome === 'NOOP_IDEMPOTENT') {
+      return currentOrder;
+    }
 
     const timestampColumn =
       nextStatus === 'READY'
@@ -272,10 +274,7 @@ export async function transitionOrderStatus(
       params,
     );
 
-    if (
-      (nextStatus === 'DELIVERED' || nextStatus === 'CANCELLED') &&
-      currentOrder.rider_id
-    ) {
+    if ((nextStatus === 'DELIVERED' || nextStatus === 'CANCELLED') && currentOrder.rider_id) {
       await client.query(
         `UPDATE riders
          SET active_orders = GREATEST(0, active_orders - 1)
@@ -295,10 +294,16 @@ export async function transitionOrderStatus(
   });
 
   if (updatedOrder.status === 'READY' && hooks.onOrderReady) {
-    await hooks.onOrderReady(updatedOrder.id);
+    try {
+      await hooks.onOrderReady(updatedOrder.id);
+    } catch (err) {
+      console.error('Failed to enqueue dispatch job for READY order; sweeper will recover:', err);
+    }
   }
   if (hooks.onOrderStatusChanged) {
-    await hooks.onOrderStatusChanged(updatedOrder);
+    await hooks.onOrderStatusChanged(updatedOrder).catch((err) => {
+      console.error('Failed to publish tracking status change:', err);
+    });
   }
 
   return updatedOrder;

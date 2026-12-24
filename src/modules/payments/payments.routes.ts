@@ -35,23 +35,16 @@ const paymentWebhookResponseSchema = z.object({
   payment_status: z.enum(['PENDING', 'SUCCEEDED', 'FAILED']),
 });
 
-export const paymentsRoutes: FastifyPluginAsync<PaymentsRoutesOptions> = async (
-  fastify,
-  opts,
-) => {
-  fastify.addContentTypeParser(
-    'application/json',
-    { parseAs: 'string' },
-    (req, body, done) => {
-      const raw = typeof body === 'string' ? body : body.toString('utf8');
-      (req as RequestWithRawBody).rawBody = raw;
-      try {
-        done(null, raw ? JSON.parse(raw) : {});
-      } catch {
-        done(new AppError(400, 'INVALID_JSON', 'Invalid JSON request body'), undefined);
-      }
-    },
-  );
+export const paymentsRoutes: FastifyPluginAsync<PaymentsRoutesOptions> = async (fastify, opts) => {
+  fastify.addContentTypeParser('application/json', { parseAs: 'string' }, (req, body, done) => {
+    const raw = typeof body === 'string' ? body : body.toString('utf8');
+    (req as RequestWithRawBody).rawBody = raw;
+    try {
+      done(null, raw ? JSON.parse(raw) : {});
+    } catch {
+      done(new AppError(400, 'INVALID_JSON', 'Invalid JSON request body'), undefined);
+    }
+  });
 
   const app = fastify.withTypeProvider<ZodTypeProvider>();
 

@@ -1,11 +1,16 @@
 import { loadEnv } from './config/env.js';
 import { createDbPool } from './shared/db/pool.js';
+import { runDatabaseMigrations } from './shared/db/migrate.js';
 import { createRedisClient } from './shared/redis/client.js';
 import { createDispatchQueue } from './modules/dispatch/dispatch.queue.js';
 import { startDispatchWorker } from './modules/dispatch/dispatch.worker.js';
 
 async function main(): Promise<void> {
   const env = loadEnv();
+  if (env.AUTO_MIGRATE) {
+    await runDatabaseMigrations(env.DATABASE_URL);
+  }
+
   const pool = createDbPool(env.DATABASE_URL);
   const redis = createRedisClient(env.REDIS_URL);
   const producer = createDispatchQueue(env.REDIS_URL);

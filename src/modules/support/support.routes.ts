@@ -6,11 +6,7 @@ import { z } from 'zod';
 import type { Env } from '../../config/env.js';
 import { createAuthenticateHook, requireRoles } from '../../shared/auth/jwt.js';
 import { AppError } from '../../shared/errors/app-error.js';
-import {
-  askOrderSupport,
-  getOpsDelaySummary,
-  type LlmRunner,
-} from './support.service.js';
+import { askOrderSupport, getOpsDelaySummary, type LlmRunner } from './support.service.js';
 
 interface SupportRoutesOptions {
   env: Env;
@@ -47,8 +43,7 @@ export const supportRoutes: FastifyPluginAsync<SupportRoutesOptions> = async (fa
       },
     },
     async (request) => {
-      const question =
-        request.body.question ?? request.body.message ?? request.body.query ?? '';
+      const question = request.body.question ?? request.body.message ?? request.body.query ?? '';
       if (!question.trim()) {
         throw new AppError(400, 'VALIDATION_ERROR', 'Support question cannot be empty');
       }

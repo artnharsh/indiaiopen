@@ -39,9 +39,7 @@ export function parseRedisConnection(redisUrl: string): {
     port: url.port ? Number(url.port) : 6379,
     ...(url.password ? { password: decodeURIComponent(url.password) } : {}),
     ...(url.username ? { username: decodeURIComponent(url.username) } : {}),
-    ...(url.pathname && url.pathname.length > 1
-      ? { db: Number(url.pathname.slice(1)) || 0 }
-      : {}),
+    ...(url.pathname && url.pathname.length > 1 ? { db: Number(url.pathname.slice(1)) || 0 } : {}),
   };
 }
 

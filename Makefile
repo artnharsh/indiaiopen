@@ -1,4 +1,4 @@
-.PHONY: help install up down logs migrate dev worker build start start-worker typecheck lint format test test-int sim sim-300 docker-up docker-down docker-build
+.PHONY: help install up down logs migrate seed dev worker build start start-worker typecheck lint format test test-int sim sim-300 docker-up docker-down docker-build
 
 help:
 	@echo "Tomato Live — Available Make Targets:"
@@ -7,6 +7,7 @@ help:
 	@echo "  make down          Stop Docker Compose services"
 	@echo "  make logs          Tail Docker Compose logs"
 	@echo "  make migrate       Run PostgreSQL database migrations"
+	@echo "  make seed          Seed demo login accounts (customer/restaurant/rider/admin)"
 	@echo "  make dev           Start API/SSE server in watch mode"
 	@echo "  make worker        Start BullMQ dispatch worker in watch mode"
 	@echo "  make build         Compile TypeScript to dist/"
@@ -37,6 +38,9 @@ logs:
 
 migrate:
 	npm run migrate
+
+seed:
+	npm run seed
 
 dev:
 	npm run dev

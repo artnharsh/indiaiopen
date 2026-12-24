@@ -85,13 +85,10 @@ describe('Dispatch Offers & Concurrency Guards (M4)', () => {
 
     const pool = { connect: vi.fn().mockResolvedValue(client) } as unknown as Pool;
 
-    await expect(acceptDispatchOffer(pool, riderId, offerId)).rejects.toThrowError(
-      /expired/,
-    );
-    expect(client.query).toHaveBeenCalledWith(
-      expect.stringContaining("SET status = 'EXPIRED'"),
-      [offerId],
-    );
+    await expect(acceptDispatchOffer(pool, riderId, offerId)).rejects.toThrowError(/expired/);
+    expect(client.query).toHaveBeenCalledWith(expect.stringContaining("SET status = 'EXPIRED'"), [
+      offerId,
+    ]);
   });
 
   it('rejects offer acceptance when rider is at capacity', async () => {
@@ -125,9 +122,7 @@ describe('Dispatch Offers & Concurrency Guards (M4)', () => {
 
     const pool = { connect: vi.fn().mockResolvedValue(client) } as unknown as Pool;
 
-    await expect(acceptDispatchOffer(pool, riderId, offerId)).rejects.toBeInstanceOf(
-      AppError,
-    );
+    await expect(acceptDispatchOffer(pool, riderId, offerId)).rejects.toBeInstanceOf(AppError);
   });
 
   it('handleOfferTimeout expires PENDING offer and re-enqueues dispatch; skips ACCEPTED offer', async () => {

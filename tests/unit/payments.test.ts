@@ -44,7 +44,8 @@ function makeOrder(overrides: Partial<OrderRecord> = {}): OrderRecord {
 
 describe('Webhook HMAC-SHA256 Signature Verification', () => {
   it('accepts valid X-Signature and rejects tampered body, wrong secret, and expired timestamps', () => {
-    const rawBody = '{"id":"evt_1","type":"payment.succeeded","data":{"order_id":"11111111-1111-4111-8111-111111111111","amount":420}}';
+    const rawBody =
+      '{"id":"evt_1","type":"payment.succeeded","data":{"order_id":"11111111-1111-4111-8111-111111111111","amount":420}}';
     const now = 1700000000;
     const sig = computeWebhookSignature('whsec_aiopen_r2_test', now, rawBody);
     const header = `t=${now},v1=${sig}`;
@@ -152,6 +153,30 @@ describe('POST /api/payments/webhook', () => {
     });
     expect(forged.statusCode).toBe(401);
     expect(forged.json().error.code).toBe('INVALID_WEBHOOK_SIGNATURE');
+
+    const underpaid = await app.inject({
+      method: 'POST',
+      url: '/api/payments/webhook',
+      headers: {
+        'content-type': 'application/json',
+        'x-signature': `t=${ts},v1=${computeWebhookSignature(
+          'whsec_aiopen_r2_test',
+          ts,
+          JSON.stringify({
+            id: 'evt_underpaid_1',
+            type: 'payment.succeeded',
+            data: { order_id: order.id, amount: 1 },
+          }),
+        )}`,
+      },
+      payload: JSON.stringify({
+        id: 'evt_underpaid_1',
+        type: 'payment.succeeded',
+        data: { order_id: order.id, amount: 1 },
+      }),
+    });
+    expect(underpaid.statusCode).toBe(400);
+    expect(underpaid.json().error.code).toBe('PAYMENT_AMOUNT_MISMATCH');
 
     const valid = await app.inject({
       method: 'POST',

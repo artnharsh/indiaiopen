@@ -104,11 +104,7 @@ export const ordersRoutes: FastifyPluginAsync<OrdersRoutesOptions> = async (fast
     async (request, reply) => {
       const idempotencyKey = request.headers['idempotency-key'];
       if (!idempotencyKey || typeof idempotencyKey !== 'string' || !idempotencyKey.trim()) {
-        throw new AppError(
-          400,
-          'MISSING_IDEMPOTENCY_KEY',
-          'Idempotency-Key header is required',
-        );
+        throw new AppError(400, 'MISSING_IDEMPOTENCY_KEY', 'Idempotency-Key header is required');
       }
 
       const result = await createOrderIdempotent(

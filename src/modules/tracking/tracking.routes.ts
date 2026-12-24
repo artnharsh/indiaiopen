@@ -6,7 +6,11 @@ import { z } from 'zod';
 import type { Env } from '../../config/env.js';
 import { verifyActorToken } from '../../shared/auth/jwt.js';
 import { AppError } from '../../shared/errors/app-error.js';
-import { getOrderTrackingSnapshot, orderTrackChannel } from './tracking.service.js';
+import {
+  createTrackingHub,
+  getOrderTrackingSnapshot,
+  orderTrackChannel,
+} from './tracking.service.js';
 
 interface TrackingRoutesOptions {
   env: Env;
@@ -22,11 +26,13 @@ const trackQuerySchema = z.object({
   token: z.string().min(1).optional(),
 });
 
-export const trackingRoutes: FastifyPluginAsync<TrackingRoutesOptions> = async (
-  fastify,
-  opts,
-) => {
+export const trackingRoutes: FastifyPluginAsync<TrackingRoutesOptions> = async (fastify, opts) => {
   const app = fastify.withTypeProvider<ZodTypeProvider>();
+  const hub = createTrackingHub(opts.redis);
+
+  fastify.addHook('onClose', async () => {
+    await hub.close();
+  });
 
   app.get(
     '/:id/track',
@@ -53,24 +59,25 @@ export const trackingRoutes: FastifyPluginAsync<TrackingRoutesOptions> = async (
       const orderId = request.params.id;
       const channel = orderTrackChannel(orderId);
 
-      // Subscribe before reading initial snapshot so events during snapshot query are buffered
       const buffered: string[] = [];
       let snapshotSent = false;
-      let subscriber: Redis | null = null;
       let closed = false;
 
-      if (typeof opts.redis.duplicate === 'function') {
-        subscriber = opts.redis.duplicate();
-        subscriber.on('message', (msgChannel, message) => {
-          if (msgChannel !== channel || closed) return;
-          if (!snapshotSent) {
-            buffered.push(message);
-          } else if (!reply.raw.writableEnded) {
-            reply.raw.write(`data: ${message}\n\n`);
-          }
-        });
-        await subscriber.subscribe(channel);
-      }
+      const unsubscribe = await hub.subscribe(channel, (message) => {
+        if (closed) return;
+        if (!snapshotSent) {
+          buffered.push(message);
+        } else if (!reply.raw.writableEnded) {
+          reply.raw.write(`data: ${message}\n\n`);
+        }
+      });
+
+      const onEarlyClose = () => {
+        if (closed) return;
+        closed = true;
+        void unsubscribe();
+      };
+      request.raw.on('close', onEarlyClose);
 
       let initialSnapshot;
       try {
@@ -83,11 +90,16 @@ export const trackingRoutes: FastifyPluginAsync<TrackingRoutesOptions> = async (
           'snapshot',
         );
       } catch (err) {
-        if (subscriber) {
-          await subscriber.unsubscribe(channel).catch(() => {});
-          await subscriber.quit().catch(() => {});
-        }
+        request.raw.off('close', onEarlyClose);
+        closed = true;
+        await unsubscribe();
         throw err;
+      }
+
+      if (closed || request.raw.destroyed) {
+        closed = true;
+        await unsubscribe();
+        return;
       }
 
       reply.hijack();
@@ -123,14 +135,10 @@ export const trackingRoutes: FastifyPluginAsync<TrackingRoutesOptions> = async (
         if (closed) return;
         closed = true;
         clearInterval(heartbeat);
-        if (subscriber) {
-          void subscriber
-            .unsubscribe(channel)
-            .then(() => subscriber?.quit())
-            .catch(() => {});
-        }
+        void unsubscribe();
       };
 
+      request.raw.off('close', onEarlyClose);
       request.raw.on('close', cleanup);
     },
   );

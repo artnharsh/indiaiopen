@@ -68,11 +68,7 @@ describe('Rider Location Store (M3)', () => {
       online: true,
     });
     expect(pipeline.geoadd).toHaveBeenCalledWith(RIDERS_GEO_KEY, 77.5946, 12.9716, riderId);
-    expect(pipeline.zadd).toHaveBeenCalledWith(
-      RIDERS_LAST_SEEN_KEY,
-      expect.any(Number),
-      riderId,
-    );
+    expect(pipeline.zadd).toHaveBeenCalledWith(RIDERS_LAST_SEEN_KEY, expect.any(Number), riderId);
     expect(pipeline.expire).toHaveBeenCalledWith(`rider:pos:${riderId}`, 120);
     expect(onRiderLocationUpdated).toHaveBeenCalledWith(
       expect.objectContaining({ riderId, lat: 12.9716, lng: 77.5946 }),
@@ -92,9 +88,7 @@ describe('Rider Location Store (M3)', () => {
         ['rider-fresh', '0.4', ['77.595', '12.972']],
         ['rider-stale', '0.2', ['77.594', '12.971']],
       ]),
-      zmscore: vi
-        .fn()
-        .mockResolvedValue([String(nowMs - 10_000), String(nowMs - 65_000)]),
+      zmscore: vi.fn().mockResolvedValue([String(nowMs - 10_000), String(nowMs - 65_000)]),
       pipeline: vi.fn().mockReturnValue(pipeline),
     } as unknown as Redis;
 

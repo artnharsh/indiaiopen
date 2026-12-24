@@ -3,7 +3,7 @@ import type { Redis } from 'ioredis';
 import type { AuthActor } from '../../shared/auth/jwt.js';
 import { AppError } from '../../shared/errors/app-error.js';
 import { assertOrderOwnership, type OrderStatus } from '../orders/orders.state-machine.js';
-import { getRiderLocation } from '../riders/riders.location.js';
+import { getRiderLocation, riderIdleKey } from '../riders/riders.location.js';
 import { computeOrderEtaSeconds } from './tracking.eta.js';
 
 export function orderTrackChannel(orderId: string): string {
@@ -18,6 +18,84 @@ export interface TrackingEventPayload {
   rider_location: { lat: number; lng: number } | null;
   eta_seconds: number;
   updated_at: string;
+}
+
+export type TrackingListener = (message: string) => void;
+
+export interface TrackingHub {
+  subscribe(channel: string, listener: TrackingListener): Promise<() => Promise<void>>;
+  close(): Promise<void>;
+}
+
+export function createTrackingHub(redis: Redis): TrackingHub {
+  const listenersByChannel = new Map<string, Set<TrackingListener>>();
+  let subscriber: Redis | null = null;
+  let subscriberInitPromise: Promise<Redis | null> | null = null;
+
+  const ensureSubscriber = async (): Promise<Redis | null> => {
+    if (subscriber) return subscriber;
+    if (subscriberInitPromise) return subscriberInitPromise;
+
+    if (typeof redis.duplicate !== 'function') {
+      return null;
+    }
+
+    subscriberInitPromise = (async () => {
+      const sub = redis.duplicate();
+      sub.on('message', (channel, message) => {
+        const set = listenersByChannel.get(channel);
+        if (!set) return;
+        for (const fn of set) {
+          fn(message);
+        }
+      });
+      subscriber = sub;
+      return sub;
+    })();
+
+    return subscriberInitPromise;
+  };
+
+  return {
+    async subscribe(channel: string, listener: TrackingListener): Promise<() => Promise<void>> {
+      let set = listenersByChannel.get(channel);
+      const isFirstListener = !set || set.size === 0;
+      if (!set) {
+        set = new Set();
+        listenersByChannel.set(channel, set);
+      }
+      set.add(listener);
+
+      const sub = await ensureSubscriber();
+      if (sub && isFirstListener) {
+        await sub.subscribe(channel);
+      }
+
+      let removed = false;
+      return async () => {
+        if (removed) return;
+        removed = true;
+        const current = listenersByChannel.get(channel);
+        if (!current) return;
+        current.delete(listener);
+        if (current.size === 0) {
+          listenersByChannel.delete(channel);
+          if (sub) {
+            await sub.unsubscribe(channel).catch(() => {});
+          }
+        }
+      };
+    },
+
+    async close(): Promise<void> {
+      listenersByChannel.clear();
+      if (subscriber) {
+        const sub = subscriber;
+        subscriber = null;
+        await sub.quit().catch(() => {});
+      }
+    },
+  };
 }
 
 interface OrderTrackingRow {
@@ -134,6 +212,14 @@ export async function publishTrackingForRiderMovement(
   redis: Redis,
   event: { riderId: string; lat: number; lng: number; updatedAtMs: number },
 ): Promise<void> {
+  const idleKey = riderIdleKey(event.riderId);
+  if (typeof redis.get === 'function') {
+    const isIdle = await redis.get(idleKey);
+    if (isIdle === '1') {
+      return;
+    }
+  }
+
   const activeOrders = await pool.query<{
     id: string;
     status: OrderStatus;
@@ -151,6 +237,9 @@ export async function publishTrackingForRiderMovement(
   );
 
   if (activeOrders.rows.length === 0) {
+    if (typeof redis.set === 'function') {
+      await redis.set(idleKey, '1', 'EX', 30);
+    }
     return;
   }
 

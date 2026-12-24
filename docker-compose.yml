@@ -7,11 +7,11 @@ services:
       POSTGRES_PASSWORD: tomato
       POSTGRES_DB: tomato_live
     ports:
-      - "${POSTGRES_PORT:-5432}:5432"
+      - '${POSTGRES_PORT:-5432}:5432'
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U tomato -d tomato_live"]
+      test: ['CMD-SHELL', 'pg_isready -U tomato -d tomato_live']
       interval: 5s
       timeout: 3s
       retries: 10
@@ -19,13 +19,13 @@ services:
   redis:
     image: redis:7-alpine
     container_name: tomato-redis
-    command: ["redis-server", "--appendonly", "yes"]
+    command: ['redis-server', '--appendonly', 'yes']
     ports:
-      - "${REDIS_PORT:-6379}:6379"
+      - '${REDIS_PORT:-6379}:6379'
     volumes:
       - redis_data:/data
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ['CMD', 'redis-cli', 'ping']
       interval: 5s
       timeout: 3s
       retries: 10
@@ -38,32 +38,32 @@ services:
     environment:
       DATABASE_URL: postgres://tomato:tomato@postgres:5432/tomato_live
       REDIS_URL: redis://redis:6379
-      AUTO_MIGRATE: "true"
+      AUTO_MIGRATE: 'true'
     ports:
-      - "3000:3000"
+      - '3000:3000'
     depends_on:
       postgres:
         condition: service_healthy
       redis:
         condition: service_healthy
-    profiles: ["full"]
+    profiles: ['full']
 
   worker:
     build: .
     container_name: tomato-worker
-    command: ["node", "dist/worker.js"]
+    command: ['node', 'dist/worker.js']
     env_file:
       - .env
     environment:
       DATABASE_URL: postgres://tomato:tomato@postgres:5432/tomato_live
       REDIS_URL: redis://redis:6379
-      AUTO_MIGRATE: "true"
+      AUTO_MIGRATE: 'true'
     depends_on:
       postgres:
         condition: service_healthy
       redis:
         condition: service_healthy
-    profiles: ["full"]
+    profiles: ['full']
 
 volumes:
   postgres_data:

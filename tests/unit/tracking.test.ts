@@ -89,7 +89,7 @@ describe('Live Tracking & Dynamic ETA (M5)', () => {
     await publishTrackingForRiderMovement(pool, redis, {
       riderId,
       lat: 12.98,
-      lng: 77.60,
+      lng: 77.6,
       updatedAtMs: 1_700_000_000_000,
     });
 
@@ -98,6 +98,23 @@ describe('Live Tracking & Dynamic ETA (M5)', () => {
       expect.stringContaining('"type":"location"'),
     );
     expect(pipeline.exec).toHaveBeenCalledOnce();
+  });
+
+  it('skips PostgreSQL lookup when rider is cached idle in Redis', async () => {
+    const pool = { query: vi.fn() } as unknown as Pool;
+    const redis = {
+      get: vi.fn().mockResolvedValue('1'),
+      pipeline: vi.fn(),
+    } as unknown as Redis;
+
+    await publishTrackingForRiderMovement(pool, redis, {
+      riderId: '22222222-2222-4222-8222-222222222222',
+      lat: 12.98,
+      lng: 77.6,
+      updatedAtMs: 1_700_000_000_000,
+    });
+
+    expect(pool.query).not.toHaveBeenCalled();
   });
 
   it('rejects unauthorized SSE subscription for another customer order', async () => {

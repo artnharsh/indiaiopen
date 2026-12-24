@@ -1,11 +1,7 @@
 import type { Pool } from 'pg';
 import { withTransaction } from '../../shared/db/pool.js';
 import { AppError } from '../../shared/errors/app-error.js';
-import {
-  mapOrderRow,
-  recordOrderEvent,
-  type OrderServiceHooks,
-} from '../orders/orders.service.js';
+import { mapOrderRow, recordOrderEvent, type OrderServiceHooks } from '../orders/orders.service.js';
 import type { OrderRecord, OrderStatus } from '../orders/orders.state-machine.js';
 
 export interface PaymentWebhookPayload {
@@ -44,18 +40,24 @@ export async function processPaymentWebhook(
 
     const currentOrder = mapOrderRow(orderRow);
 
+    if (
+      payload.type === 'payment.succeeded' &&
+      Math.abs(Number(payload.data.amount) - Number(currentOrder.total)) > 0.01
+    ) {
+      throw new AppError(
+        400,
+        'PAYMENT_AMOUNT_MISMATCH',
+        `Payment amount ${payload.data.amount} does not match order total ${currentOrder.total}`,
+        { expected: currentOrder.total, received: payload.data.amount },
+      );
+    }
+
     const insertEvent = await client.query<{ event_id: string }>(
       `INSERT INTO payment_events (event_id, order_id, event_type, amount, signature_timestamp)
        VALUES ($1, $2, $3, $4, $5)
        ON CONFLICT (event_id) DO NOTHING
        RETURNING event_id`,
-      [
-        payload.id,
-        payload.data.order_id,
-        payload.type,
-        payload.data.amount,
-        signatureTimestamp,
-      ],
+      [payload.id, payload.data.order_id, payload.type, payload.data.amount, signatureTimestamp],
     );
 
     if (!insertEvent.rowCount) {

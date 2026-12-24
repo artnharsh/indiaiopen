@@ -5,10 +5,7 @@ import { AppError } from '../../shared/errors/app-error.js';
 import { getOrderById } from '../orders/orders.service.js';
 import { getRiderLocation } from '../riders/riders.location.js';
 import { getOrderTrackingSnapshot } from '../tracking/tracking.service.js';
-import {
-  classifyOrderDelay,
-  type DelayClassificationResult,
-} from './support.classifier.js';
+import { classifyOrderDelay, type DelayClassificationResult } from './support.classifier.js';
 
 export interface SupportToolContext {
   pool: Pool;
@@ -33,7 +30,8 @@ export async function toolGetLatestCustomerOrder(ctx: SupportToolContext) {
   return {
     order_id: row.id,
     status: row.status,
-    created_at: row.created_at instanceof Date ? row.created_at.toISOString() : String(row.created_at),
+    created_at:
+      row.created_at instanceof Date ? row.created_at.toISOString() : String(row.created_at),
   };
 }
 
@@ -101,8 +99,7 @@ export async function toolGetDispatchHistory(ctx: SupportToolContext, orderId: s
     recent_events: eventsRes.rows.map((e) => ({
       event_type: e.event_type,
       metadata: e.metadata,
-      created_at:
-        e.created_at instanceof Date ? e.created_at.toISOString() : String(e.created_at),
+      created_at: e.created_at instanceof Date ? e.created_at.toISOString() : String(e.created_at),
     })),
   };
 }

@@ -4,11 +4,7 @@ import type { Pool } from 'pg';
 import type { Redis } from 'ioredis';
 import { z } from 'zod';
 import type { Env } from '../../config/env.js';
-import {
-  assertActorOrAdmin,
-  createAuthenticateHook,
-  requireRoles,
-} from '../../shared/auth/jwt.js';
+import { assertActorOrAdmin, createAuthenticateHook, requireRoles } from '../../shared/auth/jwt.js';
 import { AppError } from '../../shared/errors/app-error.js';
 import type { OrderServiceHooks } from '../orders/orders.service.js';
 import { acceptDispatchOffer, getActiveRiderOffers } from '../dispatch/dispatch.service.js';
@@ -159,6 +155,7 @@ export const ridersRoutes: FastifyPluginAsync<RidersRoutesOptions> = async (fast
         request.params.id,
         request.params.offerId,
         opts.orderHooks,
+        opts.redis,
       );
     },
   );

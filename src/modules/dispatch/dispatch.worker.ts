@@ -62,7 +62,7 @@ export function startDispatchWorker(deps: {
     void sweepUnassignedReadyOrders(deps.pool, deps.producer).catch((err) => {
       console.error('Unassigned READY order sweep failed:', err);
     });
-  }, 15_000);
+  }, 5_000);
   sweepInterval.unref();
 
   return {

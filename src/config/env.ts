@@ -28,8 +28,14 @@ const envSchema = z.object({
   OFFER_TIMEOUT_SECONDS: z.coerce.number().int().positive().default(30),
   RIDER_OFFLINE_SECONDS: z.coerce.number().int().positive().default(60),
   RATE_LIMIT_ENABLED: z.string().optional(),
-  RATE_LIMIT_MAX: z.coerce.number().int().positive().default(300),
+  RATE_LIMIT_MAX: z.coerce.number().int().positive().default(3000),
   RATE_LIMIT_WINDOW_MS: z.coerce.number().int().positive().default(60000),
+  LLM_TIMEOUT_MS: z.coerce.number().int().positive().default(8000),
+  SEED_DEMO_USERS: z
+    .string()
+    .optional()
+    .transform((val) => val === 'true' || val === '1'),
+  DEMO_USER_PASSWORD: z.string().min(6).default('TomatoDemo!2026'),
   GEMINI_API_KEY: z.string().optional().default(''),
   GEMINI_MODEL: z.string().optional().default('gemini-3.5-flash-lite'),
 });

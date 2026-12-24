@@ -15,10 +15,7 @@ import {
   startDispatchWorker,
   type DispatchWorkerRuntime,
 } from '../../src/modules/dispatch/dispatch.worker.js';
-import {
-  RIDERS_GEO_KEY,
-  RIDERS_LAST_SEEN_KEY,
-} from '../../src/modules/riders/riders.location.js';
+import { RIDERS_GEO_KEY, RIDERS_LAST_SEEN_KEY } from '../../src/modules/riders/riders.location.js';
 
 describe('G1 Integration Tests: Dispatch Races, Timeouts, Webhooks & Idempotency', () => {
   let env: Env;
@@ -54,16 +51,22 @@ describe('G1 Integration Tests: Dispatch Races, Timeouts, Webhooks & Idempotency
     });
   });
 
-  beforeEach(async () => {
+  async function cleanupAllState() {
     await pool.query('TRUNCATE users CASCADE');
     const posKeys = await redis.keys('rider:pos:*');
-    const keysToDelete = [RIDERS_GEO_KEY, RIDERS_LAST_SEEN_KEY, ...posKeys];
+    const idleKeys = await redis.keys('rider:idle:*');
+    const keysToDelete = [RIDERS_GEO_KEY, RIDERS_LAST_SEEN_KEY, ...posKeys, ...idleKeys];
     if (keysToDelete.length > 0) {
       await redis.del(...keysToDelete);
     }
+  }
+
+  beforeEach(async () => {
+    await cleanupAllState();
   });
 
   afterAll(async () => {
+    await cleanupAllState();
     await app.close();
     await workerRuntime.close();
     await producer.close();
@@ -429,7 +432,9 @@ describe('G1 Integration Tests: Dispatch Races, Timeouts, Webhooks & Idempotency
     }
 
     const [ordersCheck, offersDupCheck, capCheck] = await Promise.all([
-      pool.query<{ assigned: string }>('SELECT COUNT(*) AS assigned FROM orders WHERE rider_id IS NOT NULL'),
+      pool.query<{ assigned: string }>(
+        'SELECT COUNT(*) AS assigned FROM orders WHERE rider_id IS NOT NULL',
+      ),
       pool.query<{ order_id: string }>(
         `SELECT order_id FROM dispatch_offers WHERE status = 'ACCEPTED' GROUP BY order_id HAVING COUNT(*) > 1`,
       ),
@@ -442,4 +447,140 @@ describe('G1 Integration Tests: Dispatch Races, Timeouts, Webhooks & Idempotency
     expect(offersDupCheck.rows).toHaveLength(0);
     expect(capCheck.rows).toHaveLength(0);
   }, 25000);
+
+  it('rejects payment underpayment, allows idempotent restaurant ACCEPTED, and dispatches across 60 riders (no 50-rider cutoff)', async () => {
+    const { riders, restaurants, customers } = await seedActors(60, 2, 60, 1);
+
+    await Promise.all(
+      riders.map((r, i) =>
+        app.inject({
+          method: 'POST',
+          url: `/api/riders/${r.id}/location`,
+          headers: { authorization: `Bearer ${r.token}` },
+          payload: {
+            lat: 12.9716 + (i % 10) * 0.0005,
+            lng: 77.5946 + Math.floor(i / 10) * 0.0005,
+          },
+        }),
+      ),
+    );
+
+    const orderIds: string[] = [];
+    for (let i = 0; i < 60; i++) {
+      const rest = restaurants[i % restaurants.length]!;
+      const cust = customers[i]!;
+      const ord = (
+        await app.inject({
+          method: 'POST',
+          url: '/api/orders',
+          headers: {
+            authorization: `Bearer ${cust.token}`,
+            'idempotency-key': `cap60-ord-${i}`,
+          },
+          payload: { restaurant_id: rest.id, total: 500 },
+        })
+      ).json();
+
+      if (i === 0) {
+        const underpay = await payOrder(ord.id, 1, 'evt_underpay_60');
+        expect(underpay.statusCode).toBe(400);
+        expect(underpay.json().error.code).toBe('PAYMENT_AMOUNT_MISMATCH');
+      }
+
+      const paid = await payOrder(ord.id, 500, `evt_cap60_${i}`);
+      expect(paid.statusCode).toBe(200);
+
+      if (i === 0) {
+        const restAccept = await app.inject({
+          method: 'POST',
+          url: `/api/orders/${ord.id}/status`,
+          headers: { authorization: `Bearer ${rest.token}` },
+          payload: { status: 'ACCEPTED' },
+        });
+        expect(restAccept.statusCode).toBe(200);
+        expect(restAccept.json().status).toBe('ACCEPTED');
+      }
+
+      orderIds.push(ord.id);
+    }
+
+    await Promise.all(
+      orderIds.map((id, i) =>
+        app.inject({
+          method: 'POST',
+          url: `/api/orders/${id}/status`,
+          headers: { authorization: `Bearer ${restaurants[i % restaurants.length]!.token}` },
+          payload: { status: 'READY' },
+        }),
+      ),
+    );
+
+    const deadline = Date.now() + 18_000;
+    while (Date.now() < deadline) {
+      const assignedRes = await pool.query<{ cnt: string }>(
+        'SELECT COUNT(*) AS cnt FROM orders WHERE rider_id IS NOT NULL',
+      );
+      if (Number(assignedRes.rows[0]?.cnt) === 60) break;
+
+      await Promise.all(
+        riders.map(async (r) => {
+          const offersRes = await app.inject({
+            method: 'GET',
+            url: `/api/riders/${r.id}/offers`,
+            headers: { authorization: `Bearer ${r.token}` },
+          });
+          const offers = offersRes.json().offers as Array<{ offer_id: string }>;
+          for (const o of offers) {
+            await app.inject({
+              method: 'POST',
+              url: `/api/riders/${r.id}/offers/${o.offer_id}/accept`,
+              headers: { authorization: `Bearer ${r.token}` },
+            });
+          }
+        }),
+      );
+      await new Promise((r) => setTimeout(r, 100));
+    }
+
+    const assignedFinal = await pool.query<{ cnt: string }>(
+      'SELECT COUNT(*) AS cnt FROM orders WHERE rider_id IS NOT NULL',
+    );
+    expect(Number(assignedFinal.rows[0]?.cnt)).toBe(60);
+  }, 30000);
+
+  it('recovers a READY order when a rider comes online 6s later via sweeper', async () => {
+    const { riders, restaurants, customers } = await seedActors(1, 1, 1, 1);
+    const rider = riders[0]!;
+    const rest = restaurants[0]!;
+    const cust = customers[0]!;
+
+    const ord = (
+      await app.inject({
+        method: 'POST',
+        url: '/api/orders',
+        headers: { authorization: `Bearer ${cust.token}`, 'idempotency-key': 'late-rider-1' },
+        payload: { restaurant_id: rest.id, total: 250 },
+      })
+    ).json();
+    await payOrder(ord.id, 250, 'evt_late_rider_1');
+    await app.inject({
+      method: 'POST',
+      url: `/api/orders/${ord.id}/status`,
+      headers: { authorization: `Bearer ${rest.token}` },
+      payload: { status: 'READY' },
+    });
+
+    // Rider comes online after initial dispatch attempts see zero online riders
+    await new Promise((r) => setTimeout(r, 1500));
+    await app.inject({
+      method: 'POST',
+      url: `/api/riders/${rider.id}/location`,
+      headers: { authorization: `Bearer ${rider.token}` },
+      payload: { lat: 12.9716, lng: 77.5946 },
+    });
+
+    const offers = await waitForOffers(rider.id, rider.token);
+    expect(offers).toHaveLength(1);
+    expect(offers[0]!.order_id).toBe(ord.id);
+  }, 15000);
 });

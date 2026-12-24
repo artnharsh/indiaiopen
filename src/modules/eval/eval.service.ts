@@ -45,11 +45,7 @@ export async function seedEvalActors(
       await client.query(
         `INSERT INTO users (id, role, name)
          SELECT * FROM UNNEST($1::uuid[], $2::text[], $3::text[])`,
-        [
-          allUsers.map((u) => u.id),
-          allUsers.map((u) => u.role),
-          allUsers.map((u) => u.name),
-        ],
+        [allUsers.map((u) => u.id), allUsers.map((u) => u.role), allUsers.map((u) => u.name)],
       );
     }
 

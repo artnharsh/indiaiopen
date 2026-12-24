@@ -4,7 +4,7 @@ import type { Redis } from 'ioredis';
 import type { Env } from '../../config/env.js';
 import type { AuthActor } from '../../shared/auth/jwt.js';
 import { AppError } from '../../shared/errors/app-error.js';
-import type { OrderStatus } from '../orders/orders.state-machine.js';
+import { ORDER_STATUSES, type OrderStatus } from '../orders/orders.state-machine.js';
 import type { DelayClassificationResult, DelayReasonCode } from './support.classifier.js';
 import {
   toolClassifyDelayReason,
@@ -187,6 +187,38 @@ function buildFallbackAnswer(params: {
   return `Order status is currently ${params.status}.${riderPhrase}${etaPhrase} ${params.delay.summary}`;
 }
 
+function isAnswerStatusConsistent(answer: string, actualStatus: OrderStatus): boolean {
+  const upper = answer.toUpperCase();
+  for (const status of ORDER_STATUSES) {
+    if (status === actualStatus) continue;
+    const explicitPattern = new RegExp(
+      `\\b(STATUS\\s+IS|CURRENTLY|STATE\\s+IS)\\s+\\**${status}\\**\\b`,
+    );
+    if (explicitPattern.test(upper)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error(`${label} timed out after ${timeoutMs}ms`)),
+          timeoutMs,
+        );
+        timer.unref();
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 export async function askOrderSupport(
   deps: {
     env: Env;
@@ -241,11 +273,21 @@ export async function askOrderSupport(
   const runner = deps.llmRunner !== undefined ? deps.llmRunner : createGeminiRunner(deps.env);
   if (runner) {
     try {
-      const geminiAnswer = await runner.generateGroundedAnswer({
-        question: input.question,
-        orderId: targetOrderId,
-        executeTool,
-      });
+      const geminiAnswer = await withTimeout(
+        runner.generateGroundedAnswer({
+          question: input.question,
+          orderId: targetOrderId,
+          executeTool,
+        }),
+        deps.env.LLM_TIMEOUT_MS,
+        'Gemini support generation',
+      );
+
+      if (!isAnswerStatusConsistent(geminiAnswer, trackingSnap.status)) {
+        throw new Error(
+          `LLM answer contradicted authoritative order status ${trackingSnap.status}`,
+        );
+      }
 
       return {
         answer: geminiAnswer,

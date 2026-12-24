@@ -122,6 +122,10 @@ export async function pruneOfflineRiders(
   return staleIds.length;
 }
 
+export function riderIdleKey(riderId: string): string {
+  return `rider:idle:${riderId}`;
+}
+
 export async function findNearbyOnlineRiders(
   redis: Redis,
   params: {
@@ -134,7 +138,7 @@ export async function findNearbyOnlineRiders(
   },
 ): Promise<NearbyRider[]> {
   const nowMs = params.nowMs ?? Date.now();
-  const limit = params.limit ?? 50;
+  const limit = params.limit ?? 2000;
 
   const rawResults = (await redis.geosearch(
     RIDERS_GEO_KEY,

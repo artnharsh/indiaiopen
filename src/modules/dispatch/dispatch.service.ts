@@ -3,13 +3,9 @@ import type { Redis } from 'ioredis';
 import type { Env } from '../../config/env.js';
 import { withTransaction } from '../../shared/db/pool.js';
 import { AppError } from '../../shared/errors/app-error.js';
-import {
-  mapOrderRow,
-  recordOrderEvent,
-  type OrderServiceHooks,
-} from '../orders/orders.service.js';
+import { mapOrderRow, recordOrderEvent, type OrderServiceHooks } from '../orders/orders.service.js';
 import type { OrderRecord } from '../orders/orders.state-machine.js';
-import { findNearbyOnlineRiders } from '../riders/riders.location.js';
+import { findNearbyOnlineRiders, riderIdleKey } from '../riders/riders.location.js';
 import type { DispatchProducer } from './dispatch.queue.js';
 
 export interface RiderOfferItem {
@@ -63,7 +59,7 @@ export async function dispatchOrderToNearestRider(
     lng: orderInfo.lng,
     radiusKm: env.DISPATCH_RADIUS_KM,
     offlineSeconds: env.RIDER_OFFLINE_SECONDS,
-    limit: 50,
+    limit: 2000,
   });
 
   if (nearbyRiders.length === 0) {
@@ -204,6 +200,27 @@ export async function sweepUnassignedReadyOrders(
   pool: Pool,
   producer: DispatchProducer,
 ): Promise<number> {
+  await withTransaction(pool, async (client) => {
+    const expiredOffers = await client.query<{
+      id: string;
+      order_id: string;
+      rider_id: string;
+    }>(
+      `UPDATE dispatch_offers
+       SET status = 'EXPIRED', responded_at = NOW()
+       WHERE status = 'PENDING' AND expires_at <= NOW()
+       RETURNING id, order_id, rider_id`,
+    );
+
+    for (const exp of expiredOffers.rows) {
+      await recordOrderEvent(client, exp.order_id, 'DISPATCH_OFFER_EXPIRED', {
+        offer_id: exp.id,
+        rider_id: exp.rider_id,
+        source: 'sweeper',
+      });
+    }
+  });
+
   const res = await pool.query<{ id: string }>(
     `SELECT o.id
      FROM orders o
@@ -217,7 +234,7 @@ export async function sweepUnassignedReadyOrders(
            AND doff.expires_at > NOW()
        )
      ORDER BY o.ready_at ASC NULLS LAST, o.created_at ASC
-     LIMIT 50`,
+     LIMIT 200`,
   );
 
   for (const row of res.rows) {
@@ -266,10 +283,7 @@ export async function handleOfferTimeout(
   return { expired: result.expired, reEnqueued: result.shouldReenqueue };
 }
 
-export async function getActiveRiderOffers(
-  pool: Pool,
-  riderId: string,
-): Promise<RiderOfferItem[]> {
+export async function getActiveRiderOffers(pool: Pool, riderId: string): Promise<RiderOfferItem[]> {
   const res = await pool.query<RiderOfferItem>(
     `SELECT doff.id AS offer_id, doff.order_id
      FROM dispatch_offers doff
@@ -290,6 +304,7 @@ export async function acceptDispatchOffer(
   riderId: string,
   offerId: string,
   hooks: OrderServiceHooks = {},
+  redis?: Redis,
 ): Promise<AcceptOfferResult> {
   const accepted = await withTransaction(pool, async (client) => {
     const offerRes = await client.query<{
@@ -298,8 +313,9 @@ export async function acceptDispatchOffer(
       rider_id: string;
       status: string;
       expires_at: Date | string;
+      is_expired: boolean;
     }>(
-      `SELECT id, order_id, rider_id, status, expires_at
+      `SELECT id, order_id, rider_id, status, expires_at, (expires_at <= NOW()) AS is_expired
        FROM dispatch_offers
        WHERE id = $1 AND rider_id = $2
        FOR UPDATE`,
@@ -310,12 +326,14 @@ export async function acceptDispatchOffer(
       throw new AppError(404, 'OFFER_NOT_FOUND', 'Dispatch offer not found for rider');
     }
 
-    const expiresAtMs =
-      offer.expires_at instanceof Date
-        ? offer.expires_at.getTime()
-        : new Date(offer.expires_at).getTime();
+    const isExpired =
+      typeof offer.is_expired === 'boolean'
+        ? offer.is_expired
+        : (offer.expires_at instanceof Date
+            ? offer.expires_at.getTime()
+            : new Date(offer.expires_at).getTime()) <= Date.now();
 
-    if (offer.status === 'EXPIRED' || (offer.status === 'PENDING' && expiresAtMs <= Date.now())) {
+    if (offer.status === 'EXPIRED' || (offer.status === 'PENDING' && isExpired)) {
       if (offer.status === 'PENDING') {
         await client.query(
           `UPDATE dispatch_offers
@@ -413,6 +431,10 @@ export async function acceptDispatchOffer(
 
   if (accepted.outcome === 'EXPIRED') {
     throw new AppError(409, 'OFFER_EXPIRED', 'Dispatch offer has expired');
+  }
+
+  if (redis) {
+    await redis.del(riderIdleKey(riderId)).catch(() => {});
   }
 
   if (hooks.onOrderStatusChanged) {

@@ -63,6 +63,16 @@ describe('Order State Machine', () => {
     ).not.toThrow();
   });
 
+  it('allows idempotent ACCEPTED -> ACCEPTED for restaurant after payment succeeds', () => {
+    const order = makeOrder({ status: 'ACCEPTED', payment_status: 'SUCCEEDED' });
+    expect(
+      validateStatusTransition(order, 'ACCEPTED', {
+        id: order.restaurant_id,
+        role: 'restaurant',
+      }),
+    ).toBe('NOOP_IDEMPOTENT');
+  });
+
   it('rejects illegal transition PLACED -> READY and terminal DELIVERED -> CANCELLED', () => {
     const placed = makeOrder({ status: 'PLACED', payment_status: 'SUCCEEDED' });
     expect(() =>
