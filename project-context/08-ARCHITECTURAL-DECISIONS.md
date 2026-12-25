@@ -24,11 +24,11 @@
 - **Alternatives Considered**: PostGIS writes on every 5s ping; in-memory Node Map.
 - **Reason**: 100+ riders pinging every 5s (and scaling to 50,000 orders/day) creates sustained write amplification on PostgreSQL. Redis handles `GEOADD` + `ZADD` in O(log N) in-memory, works across multiple API/worker instances, and cleanly filters riders silent for `>= 60s`.
 
-## ADR-005: BullMQ Delayed Jobs for 30s Dispatch Offer Timeouts
+## ADR-005: Hybrid BullMQ Delayed Jobs & Periodic 2s Sweeper (`M4`)
 
-- **Decision**: Use BullMQ on Redis for `dispatch:order` jobs and 30-second delayed `offer:timeout` jobs.
-- **Alternatives Considered**: Polling PostgreSQL every second with `cron`; in-memory `setTimeout`.
-- **Reason**: In-memory timers are lost on crash/restart and don't scale horizontally; DB polling wastes IOPS and adds latency. BullMQ delayed jobs persist in Redis and trigger deterministically at 30s.
+- **Decision**: Use BullMQ (`tomato-dispatch`) on Redis for immediate `dispatch-order` (`jobId` deduplicated) and 30-second delayed `offer-timeout` jobs, paired with a periodic 2-second PostgreSQL/Redis worker sweeper (`DISPATCH_SWEEP_MS=2000`).
+- **Alternatives Considered**: Polling PostgreSQL exclusively without push queues; relying purely on infinite BullMQ delayed retry loops (`60x`).
+- **Reason**: BullMQ delayed timers deliver low-latency 30s timeout transitions without heavy polling, while the single 2s sweeper cleanly expires overdue `PENDING` offers, re-enqueues waiting `READY` orders without Redis delayed-queue bloat or duplicate `DISPATCH_NO_RIDER_AVAILABLE` events, and runs `releaseOfflinePrePickupOrders`.
 
 ## ADR-006: SSE over WebSocket for Live Order Tracking (`M5`)
 
@@ -71,3 +71,21 @@
 - **Decision**: Use a single Redis Lua script for `findNearbyOnlineRiders`, cache `rider:offers:{id}` + `rider:active_orders:{id}` alongside `rider:idle:{id}`, add an additive SSE offer stream (`GET /api/riders/:id/offers/stream`) using `TrackingHub` (`enableAutoPipelining: false, enableReadyCheck: false, lazyConnect: true` on subscriber sockets), and provide `src/cluster.ts` with automatic per-worker `PG_POOL_MAX` budgeting.
 - **Alternatives Considered**: Poll-only Postgres joins on `/offers` and every 5s GPS ping; single-core Node process.
 - **Reason**: Keeps Redis Pub/Sub subscribers safe under 100+ concurrent SSE connects (`ERR Can't execute 'info'` prevention), drops repeated polling/tracking DB reads to zero, removes polling delays for real-time rider clients while keeping `GET /api/riders/:id/offers` intact, and prevents Postgres connection exhaustion across clustered processes.
+
+## ADR-013: Same-Restaurant Route Batching Priority (Bonus)
+
+- **Decision**: Extend `fast_dispatch_offer` (`migrations/007_batching_and_offline_idx.sql`, partial index `idx_orders_restaurant_batching`) to prioritize eligible nearby riders who already hold an `ACCEPTED` or `READY` order at the same `restaurant_id` ahead of unbatched riders (`ORDER BY (br.rider_id IS NULL) ASC, cand.dist_rank ASC`).
+- **Alternatives Considered**: Pure distance-only ordering ignoring existing active pickup stops.
+- **Reason**: Consolidates two pickups from the same kitchen onto one rider with zero extra dispatch latency, still strictly respecting `active_orders + pending_offers < capacity` under `FOR UPDATE OF r SKIP LOCKED` + post-lock re-verification.
+
+## ADR-014: Retry-Free Waiting Recovery & Pre-Pickup Offline Rider Release
+
+- **Decision**: Remove recursive delayed `dispatch-order` retry chaining in favor of single-event `recordNoRiderAvailable` (`WHERE NOT EXISTS`) plus periodic `DISPATCH_SWEEP_MS=2000` reconciliation, and add `releaseOfflinePrePickupOrders` (`idx_orders_ready_assigned`) to unassign `READY` (pre-pickup) orders whose rider's Redis `riders:last_seen` ping is absent or older than `RIDER_OFFLINE_SECONDS`.
+- **Alternatives Considered**: Chaining delayed BullMQ retries per waiting order; leaving pre-pickup `READY` orders stuck indefinitely when a rider disconnects.
+- **Reason**: Prevents exponential Redis delayed-job pile-up when demand exceeds supply, while automatically rescuing pre-pickup `READY` orders without risking duplicate food delivery on already `PICKED_UP` orders.
+
+## ADR-015: Managed `rediss://` TLS, Secret-Redacted Logs & Zero-Tool LLM Guard
+
+- **Decision**: Enable TLS SNI (`tls: { servername: url.hostname }`) for `rediss://` URLs in `parseRedisConnection`, scrub `?token=` query values via Pino `serializers.req` (`redactRequestUrl`), reject LLM responses with `modelToolCalls === 0` into `grounded-fallback`, and prune finished BullMQ jobs (`removeOnComplete: true, removeOnFail: true`).
+- **Alternatives Considered**: Unencrypted/SNI-less BullMQ Redis options, default Pino URL logging, trusting LLM text when tools were skipped.
+- **Reason**: Ensures Render/Upstash managed TLS Redis compatibility, prevents JWT leakage via SSE `?token=` query params in stdout logs, and guarantees `POST /api/support/ask` never serves ungrounded model hallucinations.

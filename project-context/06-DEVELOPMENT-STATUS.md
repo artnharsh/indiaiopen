@@ -19,9 +19,12 @@
   - Env-toggleable Redis rate limiting (`RATE_LIMIT_ENABLED`, per-actor JWT keying)
   - Public `GET /` landing info & `GET /health`
 - **Testing & Benchmarks (`G1`, `G2`)**:
-  - `tests/unit/*`: 9 test files, 43/43 unit tests passing
-  - `tests/integration/dispatch-races.integration.test.ts`: 7/7 real PostgreSQL/Redis/BullMQ concurrency tests passing in `6.06s`
-  - `scripts/simulate.ts`: Verified `300` orders across `100` moving riders in **`2,963 ms` (`101.25 orders/sec`, `742.8 httpReq/sec`)** with polling (`offerAccept` `p95: 94.7 ms`, `0` wasted retries), **`2,856 ms` (`105.04 orders/sec`)** in SSE push mode, and **`12,690 ms` (`23.64 orders/sec`)** under `5s` saturated deliveries (`0` double assignments, `0` capacity violations, `0` rate-limit rejections)
+  - `tests/unit/*`: 9 test files, **48/48** unit tests passing (`2.29s`)
+  - `tests/integration/dispatch-races.integration.test.ts`: **11/11** real PostgreSQL/Redis/BullMQ concurrency & recovery tests passing in `8.36s` (`9.46s` runner)
+  - `scripts/simulate.ts`: Verified `300` orders across `100` moving riders in **`3,966 ms` (`75.64 orders/sec`, `580.2 httpReq/sec`, `offerAccept p95: 129.6 ms`, `0` double assignments, `0` capacity violations, `0` rate-limit hits)**
+- **Competition-Readiness Audit Remediation & Batching Bonus (`007_batching_and_offline_idx.sql`, CI)**:
+  - **P0 Fixes**: Replaced looping BullMQ delayed retries with single-event `recordNoRiderAvailable` (`WHERE NOT EXISTS`), BullMQ `jobId` deduplication (`dispatch_${orderId}`), and a single `DISPATCH_SWEEP_MS=2000` recovery sweeper; added `tls: { servername: url.hostname }` for `rediss://` URLs in `parseRedisConnection`; switched BullMQ `defaultJobOptions` to `{ removeOnComplete: true, removeOnFail: true }`.
+  - **P1 & Bonus Fixes**: Implemented `releaseOfflinePrePickupOrders` (releases `READY` orders if an assigned rider goes offline >= `RIDER_OFFLINE_SECONDS` before `PICKED_UP`); implemented same-restaurant route batching priority in `migrations/007_batching_and_offline_idx.sql` (`fast_dispatch_offer` + `idx_orders_restaurant_batching`); enforced `modelToolCalls > 0` in `support.service.ts`; added `redactRequestUrl` Pino serializer masking `?token=` query credentials in `logger.ts`; and added `.github/workflows/ci.yml` (`format:check`, `typecheck`, `lint`, `build`, `npm test`).
 - **Peak Performance & Cluster Optimization (`003`–`006` Migrations)**:
   - Collapsed multi-step order creation, webhook processing, status transitions, dispatch matching, and offer acceptance into single-RTT Postgres PL/pgSQL procedures (`migrations/004–006`) and CTEs + targeted partial indexes (`migrations/003_perf_indexes.sql`), fixing a subtle `READ COMMITTED` `SKIP LOCKED` stale-pending-count over-offer race via post-lock re-verification (`006_exact_capacity_offer.sql`).
   - Added single-RTT Redis Lua geo-online filter, Redis active-offer & active-order caches (`0`-PG GPS pings for both idle & active riders, `0`-PG synced offer polling), bounded verified-JWT cache + request-actor reuse, Redis auto-pipelining with safe lazy `enableReadyCheck: false` subscriber initialization in `createTrackingHub`, non-blocking tracking hooks, additive `GET /api/riders/:id/offers/stream` SSE push endpoint, and multi-core `src/cluster.ts` (`npm run start:cluster`) with per-worker Postgres pool budgeting.
@@ -40,12 +43,12 @@
 ## Session Handover
 
 1. **What was accomplished**:
-   - Completed full P0 + P1 + Auth Login hardening AND contract-safe **Peak Performance Optimization** (`43/43` unit tests, `7/7` real integration race tests in `6.06s`, `101.25 orders/sec` polling & `105.04 orders/sec` SSE push across 300 orders / 100 riders, and `12.69s` under 5s delivery saturation).
+   - Completed all remaining P0 + P1 competition-readiness audit fixes, Same-Restaurant Route Batching Bonus (`007_batching_and_offline_idx.sql`), CI pipeline (`.github/workflows/ci.yml`), expanded tests (**48/48** unit, **11/11** integration in `8.36s`), and synced documentation truthfully against actual code and observed benchmark results (`300/300` orders in `3,966 ms`, `75.64 orders/sec`, `580.2 httpReq/sec`).
 2. **What changed**:
-   - Migrations `002_auth_credentials.sql` through `006_exact_capacity_offer.sql`, single-RTT hot paths (`orders.service.ts`, `payments.service.ts`, `dispatch.service.ts`), Redis Lua geo (`riders.location.ts`), Redis offer/tracking caches & safe `TrackingHub` ready-check fix (`tracking.service.ts`), JWT verification cache (`jwt.ts`, `app.ts`), eval idle pre-seeding (`eval.service.ts`), additive `/api/riders/:id/offers/stream` (`riders.routes.ts`), `src/cluster.ts` (`start:cluster`), expanded simulator & unit/integration tests, and synced `README.md` + `project-context/`.
+   - `migrations/007_batching_and_offline_idx.sql`, `src/modules/dispatch/dispatch.queue.ts`, `src/modules/dispatch/dispatch.service.ts`, `src/modules/dispatch/dispatch.worker.ts`, `src/modules/support/support.service.ts`, `src/shared/logger/logger.ts`, `src/config/env.ts`, `.env.example`, `scripts/simulate.ts`, `tests/unit/*`, `tests/integration/dispatch-races.integration.test.ts`, `.github/workflows/ci.yml`, `ARCHITECTURE.md`, `README.md`, and `project-context/*`.
 3. **Current implementation state**:
-   - Feature-complete, Prettier-formatted, typechecked, linted, built, verified end-to-end with local Postgres (`max_connections=300` in Compose, safe `PG_POOL_MAX=35` default) & Redis, and demo accounts seeded (`admin@tomato.local`, `customer@tomato.local`, `restaurant@tomato.local`, `rider@tomato.local`).
+   - Feature-complete, Prettier-formatted, typechecked, linted, built, verified end-to-end with local Docker Postgres & Redis (`48/48` unit tests, `11/11` integration tests, `300/300` simulator benchmark), and demo accounts seeded (`admin@tomato.local`, `customer@tomato.local`, `restaurant@tomato.local`, `rider@tomato.local`).
 4. **Known blockers**:
-   - None in codebase. Live deployment and public GitHub push remain for submission.
+   - None in codebase. Commit, push to GitHub, and live cloud deployment remain.
 5. **What should happen next**:
-   - Commit the checkpoint, push to `origin/main`, deploy live with required env flags, and verify `/`, `/health`, `/docs`, and `POST /api/auth/login` in an incognito window.
+   - Commit this checkpoint, push to `origin/main` (verifying `.github/workflows/ci.yml`), deploy live with required env flags, and verify `/`, `/health`, `/docs`, and `POST /api/auth/login` in an incognito window.

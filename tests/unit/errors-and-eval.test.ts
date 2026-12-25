@@ -3,6 +3,7 @@ import type { Pool } from 'pg';
 import type { Redis } from 'ioredis';
 import { loadEnv } from '../../src/config/env.js';
 import { buildApp } from '../../src/shared/http/app.js';
+import { redactRequestUrl } from '../../src/shared/logger/logger.js';
 
 function createMockDeps(enableEvalHooks = true) {
   const env = loadEnv({
@@ -100,5 +101,15 @@ describe('HTTP Foundation, Error Envelope & Eval Hooks', () => {
     expect(res.statusCode).toBe(200);
     expect(res.json().openapi).toBe('3.0.3');
     await app.close();
+  });
+
+  it('redacts token query parameter from logged request URLs', () => {
+    expect(redactRequestUrl('/api/orders/123/track?token=eyJhbGci.secret.sig&foo=bar')).toBe(
+      '/api/orders/123/track?token=[REDACTED]&foo=bar',
+    );
+    expect(redactRequestUrl('/api/riders/123/offers/stream?foo=1&token=abc.def.ghi')).toBe(
+      '/api/riders/123/offers/stream?foo=1&token=[REDACTED]',
+    );
+    expect(redactRequestUrl('/api/orders/123')).toBe('/api/orders/123');
   });
 });

@@ -1,6 +1,6 @@
 # 04 - Database Schema
 
-> **Status**: PostgreSQL DDL (`migrations/001_initial_schema.sql` through `migrations/006_exact_capacity_offer.sql`), PL/pgSQL single-RTT hot-path functions, Redis GEO/ZSET/Hash/Lua keys, BullMQ (`tomato:dispatch`), and Redis Pub/Sub (`order:track:{orderId}`, `rider:offers:stream:{riderId}`) are all implemented.
+> **Status**: PostgreSQL DDL (`migrations/001_initial_schema.sql` through `migrations/007_batching_and_offline_idx.sql`), PL/pgSQL single-RTT hot-path functions, Redis GEO/ZSET/Hash/Lua keys, BullMQ (`tomato-dispatch`), and Redis Pub/Sub (`order:track:{orderId}` + per-rider `riderOffersStreamChannel`) are all implemented.
 
 ## Relational Tables (PostgreSQL)
 
@@ -75,10 +75,10 @@
 - `expires_at` (`TIMESTAMPTZ`, NOT NULL)
 - `responded_at` (`TIMESTAMPTZ`, nullable)
 - `created_at` (`TIMESTAMPTZ`, default `NOW()`)
-- **Indexes & Functions (`migrations/003_perf_indexes.sql`–`006`)**:
+- **Indexes & Functions (`migrations/003_perf_indexes.sql`–`007`)**:
   - Partial unique indexes: `UNIQUE (order_id) WHERE status = 'ACCEPTED'`, `UNIQUE (order_id, rider_id) WHERE status = 'PENDING'`.
-  - Operational indexes: `(rider_id, status, expires_at)`, `idx_dispatch_offers_order_pending`, `idx_dispatch_offers_pending_expires`, and `idx_orders_ready_unassigned`.
-  - PL/pgSQL functions: `fast_create_order_idempotent`, `fast_dispatch_offer` (post-lock capacity re-verification), and `fast_accept_dispatch_offer`.
+  - Operational indexes: `(rider_id, status, expires_at)`, `idx_dispatch_offers_order_pending`, `idx_dispatch_offers_pending_expires`, `idx_orders_ready_unassigned`, `idx_orders_restaurant_batching` (`(restaurant_id, rider_id) WHERE rider_id IS NOT NULL AND status IN ('ACCEPTED', 'READY')`), and `idx_orders_ready_assigned` (`(assigned_at) WHERE status = 'READY' AND rider_id IS NOT NULL`).
+  - PL/pgSQL functions: `fast_create_order_idempotent`, `fast_dispatch_offer` (post-lock capacity re-verification + same-restaurant batching priority returning `(outcome, offer_id, rider_id, expires_at_ms, batched)`), and `fast_accept_dispatch_offer`.
 
 ### 8. `order_events` (Audit Timeline for Tracking & AI Support)
 

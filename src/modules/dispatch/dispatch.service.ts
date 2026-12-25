@@ -5,7 +5,7 @@ import { withTransaction } from '../../shared/db/pool.js';
 import { AppError } from '../../shared/errors/app-error.js';
 import { mapOrderRow, recordOrderEvent, type OrderServiceHooks } from '../orders/orders.service.js';
 import type { OrderRecord } from '../orders/orders.state-machine.js';
-import { findNearbyOnlineRiders } from '../riders/riders.location.js';
+import { findNearbyOnlineRiders, RIDERS_LAST_SEEN_KEY } from '../riders/riders.location.js';
 import { invalidateRiderTrackingCache } from '../tracking/tracking.service.js';
 import type { DispatchProducer } from './dispatch.queue.js';
 
@@ -74,6 +74,7 @@ export interface DispatchAttemptResult {
   outcome: 'OFFERED' | 'SKIPPED' | 'NO_RIDER_AVAILABLE';
   offerId?: string;
   riderId?: string;
+  batched?: boolean;
 }
 
 export async function dispatchOrderToNearestRider(
@@ -82,7 +83,7 @@ export async function dispatchOrderToNearestRider(
   env: Env,
   producer: DispatchProducer,
   orderId: string,
-  retryCount = 0,
+  _retryCount = 0,
   restaurantCoords?: { lat: number; lng: number },
 ): Promise<DispatchAttemptResult> {
   let lat = restaurantCoords?.lat;
@@ -120,7 +121,7 @@ export async function dispatchOrderToNearestRider(
   });
 
   if (nearbyRiders.length === 0) {
-    await recordNoRiderAndRetry(pool, producer, orderId, retryCount, 'NO_ONLINE_RIDERS_IN_RADIUS');
+    await recordNoRiderAvailable(pool, orderId, 'NO_ONLINE_RIDERS_IN_RADIUS');
     return { outcome: 'NO_RIDER_AVAILABLE' };
   }
 
@@ -132,8 +133,9 @@ export async function dispatchOrderToNearestRider(
     offer_id: string | null;
     rider_id: string | null;
     expires_at_ms: string | number | null;
+    batched: boolean | null;
   }>(
-    `SELECT outcome, offer_id, rider_id, expires_at_ms
+    `SELECT outcome, offer_id, rider_id, expires_at_ms, batched
      FROM fast_dispatch_offer($1::uuid, $2::uuid[], $3::double precision[], $4::int)`,
     [orderId, candidateIds, candidateDistances, env.OFFER_TIMEOUT_SECONDS],
   );
@@ -148,7 +150,7 @@ export async function dispatchOrderToNearestRider(
     !createdOffer.offer_id ||
     !createdOffer.rider_id
   ) {
-    await recordNoRiderAndRetry(pool, producer, orderId, retryCount, 'NO_ELIGIBLE_RIDER_CAPACITY');
+    await recordNoRiderAvailable(pool, orderId, 'NO_ELIGIBLE_RIDER_CAPACITY');
     return { outcome: 'NO_RIDER_AVAILABLE' };
   }
 
@@ -177,28 +179,96 @@ export async function dispatchOrderToNearestRider(
     outcome: 'OFFERED',
     offerId: createdOffer.offer_id,
     riderId: createdOffer.rider_id,
+    batched: Boolean(createdOffer.batched),
   };
 }
 
-async function recordNoRiderAndRetry(
+async function recordNoRiderAvailable(pool: Pool, orderId: string, reason: string): Promise<void> {
+  await pool.query(
+    `INSERT INTO order_events (order_id, event_type, metadata)
+     SELECT $1, 'DISPATCH_NO_RIDER_AVAILABLE', $2::jsonb
+     WHERE NOT EXISTS (
+       SELECT 1 FROM order_events
+       WHERE order_id = $1 AND event_type = 'DISPATCH_NO_RIDER_AVAILABLE'
+     )`,
+    [orderId, JSON.stringify({ reason })],
+  );
+}
+
+export async function releaseOfflinePrePickupOrders(
   pool: Pool,
+  redis: Redis,
   producer: DispatchProducer,
-  orderId: string,
-  retryCount: number,
-  reason: string,
-): Promise<void> {
-  if (retryCount === 0) {
-    await pool.query(
-      `INSERT INTO order_events (order_id, event_type, metadata)
-       VALUES ($1, 'DISPATCH_NO_RIDER_AVAILABLE', $2::jsonb)`,
-      [orderId, JSON.stringify({ reason })],
-    );
+  offlineSeconds: number,
+  nowMs: number = Date.now(),
+): Promise<number> {
+  const candidatesRes = await pool.query<{ id: string; rider_id: string }>(
+    `SELECT id, rider_id
+     FROM orders
+     WHERE status = 'READY'
+       AND rider_id IS NOT NULL
+       AND assigned_at <= NOW() - make_interval(secs => $1::int)
+     ORDER BY assigned_at ASC
+     LIMIT 100`,
+    [offlineSeconds],
+  );
+
+  if (candidatesRes.rows.length === 0) {
+    return 0;
   }
 
-  if (retryCount < 60) {
-    const backoffMs = Math.min(5000, Math.round(500 * Math.pow(1.5, Math.min(retryCount, 6))));
-    await producer.enqueueDispatchOrder(orderId, backoffMs, retryCount + 1);
+  const riderIds = Array.from(new Set(candidatesRes.rows.map((r) => r.rider_id)));
+  const scores = await redis.zmscore(RIDERS_LAST_SEEN_KEY, ...riderIds);
+  const cutoffMs = nowMs - offlineSeconds * 1000;
+  const offlineRiders = new Set<string>();
+
+  for (let i = 0; i < riderIds.length; i++) {
+    const score = scores[i];
+    if (!score || Number(score) <= cutoffMs) {
+      offlineRiders.add(riderIds[i]!);
+    }
   }
+
+  if (offlineRiders.size === 0) {
+    return 0;
+  }
+
+  let releasedCount = 0;
+  for (const row of candidatesRes.rows) {
+    if (!offlineRiders.has(row.rider_id)) continue;
+
+    const released = await withTransaction(pool, async (client) => {
+      const upd = await client.query<{ id: string }>(
+        `UPDATE orders
+         SET rider_id = NULL, assigned_at = NULL, updated_at = NOW()
+         WHERE id = $1 AND status = 'READY' AND rider_id = $2
+         RETURNING id`,
+        [row.id, row.rider_id],
+      );
+      if (!upd.rowCount) {
+        return false;
+      }
+
+      await client.query(
+        `UPDATE riders
+         SET active_orders = GREATEST(0, active_orders - 1)
+         WHERE id = $1`,
+        [row.rider_id],
+      );
+      await recordOrderEvent(client, row.id, 'RIDER_OFFLINE_REASSIGNED', {
+        previous_rider_id: row.rider_id,
+      });
+      return true;
+    });
+
+    if (released) {
+      releasedCount++;
+      await invalidateRiderTrackingCache(redis, row.rider_id);
+      await producer.enqueueDispatchOrder(row.id, 0, 0);
+    }
+  }
+
+  return releasedCount;
 }
 
 export async function sweepUnassignedReadyOrders(

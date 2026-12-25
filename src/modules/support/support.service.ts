@@ -238,6 +238,7 @@ export async function askOrderSupport(
 
   let targetOrderId = input.order_id;
   const calledTools: string[] = [];
+  let modelToolCalls = 0;
 
   if (!targetOrderId) {
     calledTools.push('get_latest_customer_order');
@@ -248,6 +249,7 @@ export async function askOrderSupport(
   const executeTool = async (name: string, args: Record<string, unknown>): Promise<unknown> => {
     const requestedOrderId =
       typeof args.order_id === 'string' && args.order_id ? args.order_id : targetOrderId!;
+    modelToolCalls++;
     calledTools.push(name);
 
     switch (name) {
@@ -282,6 +284,10 @@ export async function askOrderSupport(
         deps.env.LLM_TIMEOUT_MS,
         'Gemini support generation',
       );
+
+      if (modelToolCalls === 0) {
+        throw new Error('LLM generated an answer without invoking any grounded support tool');
+      }
 
       if (!isAnswerStatusConsistent(geminiAnswer, trackingSnap.status)) {
         throw new Error(

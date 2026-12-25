@@ -9,13 +9,13 @@ flowchart LR
 
   API -->|Orders / Idempotency / Offers / Ledger| PG[("PostgreSQL")]
   API -->|5s GPS Pings: GEOADD + ZADD last_seen| Redis[("Redis")]
-  API -->|Enqueue READY order| Queue["BullMQ Queue (tomato:dispatch)"]
-  API -->|Subscribe order:track:{id}| PubSub["Redis Pub/Sub"]
+  API -->|Enqueue READY order| Queue["BullMQ Queue (tomato-dispatch)"]
+  API -->|Subscribe order:track:{id} & offers stream| PubSub["Redis Pub/Sub"]
   API -->|SSE stream| Clients
 
-  Queue --> Worker["Async Dispatch Worker (src/worker.ts)"]
-  Worker -->|GEOSEARCH + 60s filter| Redis
-  Worker -->|LIMIT 1 FOR UPDATE SKIP LOCKED| PG
+  Queue --> Worker["Async Dispatch Worker (src/worker.ts / src/cluster.ts)"]
+  Worker -->|Lua GEOSEARCH + 60s filter| Redis
+  Worker -->|fast_dispatch_offer / 2s sweeper| PG
   Worker -->|30s Delayed offer-timeout| Queue
 
   API -->|POST /api/support/ask| Support["AI Support Module"]
@@ -26,19 +26,22 @@ flowchart LR
 
 ## 2. Module & Process Boundaries
 
-- **Modular Monolith with Decoupled Worker (`src/server.ts` & `src/worker.ts`)**:
-  - `src/modules/eval/` — Env-gated (`ENABLE_EVAL_HOOKS`) actor seeding for `riders`, `restaurants`, and `customers`.
-  - `src/modules/orders/` — Idempotent order creation (`Idempotency-Key` + `pg_advisory_xact_lock`), strict state machine (`PLACED -> ACCEPTED -> READY -> PICKED_UP -> DELIVERED` / `CANCELLED`), and `onOrderReady` queue hook.
-  - `src/modules/payments/` — Encapsulated raw-body JSON parser, constant-time HMAC-SHA256 `X-Signature` verification, replay timestamp window, idempotent `payment_events` ledger, and atomic `PLACED -> ACCEPTED` transition.
-  - `src/modules/riders/` — High-frequency 5s GPS ingestion (`GEOADD`, `ZADD riders:last_seen`, `HSET`), 60s offline exclusion & pruning, plus `GET /offers` and atomic `accept`.
-  - `src/modules/dispatch/` — BullMQ queue producer/worker, nearest-rider search, `UNNEST ... LIMIT 1 FOR UPDATE OF r SKIP LOCKED` slot reservation, and 30s delayed offer timeout cascade.
-  - `src/modules/tracking/` — Haversine stage-aware ETA computation, Redis Pub/Sub publisher, and `GET /api/orders/:id/track` SSE stream.
-  - `src/modules/support/` — `@google/genai` tool-calling orchestrator, read-only DB/Redis tools, and deterministic ops delay-reason classifier.
-  - `src/shared/` — Environment config, `AppError` JSON envelope, Pino logger, PostgreSQL pool/transactions/migrations, Redis client, JWT RBAC, and Fastify app factory + rate limiting.
+- **Modular Monolith with Decoupled Worker (`src/server.ts`, `src/worker.ts` & multi-core `src/cluster.ts`)**:
+  - `src/modules/auth/` — Password credentials (`crypto.scryptSync` + `timingSafeEqual`), `POST /api/auth/register`, `POST /api/auth/login`, `GET /api/auth/me`, and `SEED_DEMO_USERS` bootstrapping (`scripts/seed.ts`).
+  - `src/modules/eval/` — Env-gated (`ENABLE_EVAL_HOOKS`) batch actor seeding for `riders`, `restaurants`, and `customers` (plus Redis idle pre-seeding).
+  - `src/modules/orders/` — Idempotent order creation (`Idempotency-Key` + `fast_create_order_idempotent` PL/pgSQL proc with `pg_advisory_xact_lock`), strict state machine (`PLACED -> ACCEPTED -> READY -> PICKED_UP -> DELIVERED` / `CANCELLED` + idempotent post-payment `ACCEPTED`), and `onOrderReady` fail-safe queue hook.
+  - `src/modules/payments/` — Raw-body JSON parser, constant-time HMAC-SHA256 `X-Signature` verification, replay timestamp window, `order.total` amount verification (`±0.01`), idempotent `payment_events` ledger, and single-CTE atomic `PLACED -> ACCEPTED` transition.
+  - `src/modules/riders/` — High-frequency 5s GPS ingestion via Redis pipeline (`GEOADD`, `ZADD riders:last_seen`, `HSET`) + `0`-PG-read idle/active caches, 60s offline exclusion & pruning, cached `GET /offers`, additive `GET /offers/stream` SSE push, and atomic `fast_accept_dispatch_offer`.
+  - `src/modules/dispatch/` — BullMQ queue producer/worker (`tomato-dispatch`, `jobId` deduplication, `rediss://` TLS SNI support), Lua geo-online search (`limit: 2000`), single-RTT `fast_dispatch_offer` PL/pgSQL slot reservation with post-lock live capacity re-check + same-restaurant batching priority, 30s delayed `offer-timeout` cascade, and a 2-second sweeper (`DISPATCH_SWEEP_MS=2000`) for overdue offer expiry, orphaned `READY` recovery without retry pile-up, and `releaseOfflinePrePickupOrders`.
+  - `src/modules/tracking/` — Haversine stage-aware ETA computation, post-delivery rider GPS redaction, shared `createTrackingHub` Redis Pub/Sub multiplexer (subscribes before snapshot read to avoid gaps), and `GET /api/orders/:id/track` SSE stream (`Bearer` or `?token=`).
+  - `src/modules/support/` — `@google/genai` tool-calling orchestrator with `LLM_TIMEOUT_MS` timeout, zero-tool-call & status-contradiction rejection, deterministic tool-grounded fallback, read-only DB/Redis tools, and deterministic ops delay-reason classifier (`GET /api/support/ops/delays`).
+  - `src/shared/` — Environment config, `AppError` JSON envelope, Pino logger (`redactRequestUrl` masking `?token=`), advisory-locked PostgreSQL migrations (`001`–`007`), bounded verified-JWT cache, Redis client (`enableAutoPipelining`), and Fastify app factory + toggleable rate limiting.
 
 ## 3. Data Model
 
-### PostgreSQL (`migrations/001_initial_schema.sql`)
+### PostgreSQL (`migrations/001`–`007`)
+
+- Schema migrations: `001_initial_schema.sql` (base tables & partial unique indexes), `002_auth_credentials.sql` (`users.password_hash`), `003_perf_indexes.sql` (partial indexes for pending offers & unassigned `READY` orders), `004`–`006` (PL/pgSQL single-RTT procedures `fast_create_order_idempotent`, `fast_dispatch_offer`, `fast_accept_dispatch_offer`), and `007_batching_and_offline_idx.sql` (`idx_orders_restaurant_batching`, `idx_orders_ready_assigned`, plus `batched` return column in `fast_dispatch_offer`).
 
 - `users`: `id (UUID PK)`, `role (customer|restaurant|rider|admin)`, `name`, `email`
 - `restaurants`: `id (PK/FK -> users)`, `lat`, `lng`
@@ -51,18 +54,21 @@ flowchart LR
 
 ### Redis
 
-- `riders:geo` (`GEO`) — Active rider coordinates (`GEOADD` / `GEOSEARCH`)
+- `riders:geo` (`GEO`) — Active rider coordinates (`GEOADD` / Lua `GEOSEARCH`)
 - `riders:last_seen` (`ZSET`) — Millisecond ping timestamps for 60s offline exclusion & pruning
 - `rider:pos:{riderId}` (`HASH`, TTL `120s`) — Fast O(1) coordinate lookup for SSE ETA updates
-- `order:track:{orderId}` (`Pub/Sub`) — Real-time status, location, and ETA events
-- `tomato:dispatch` (`BullMQ`) — Async `dispatch-order` and 30s delayed `offer-timeout` jobs
+- `rider:idle:{riderId}` & `rider:active_orders:{riderId}` — Short-lived rider state caches eliminating Postgres reads on 5s GPS pings
+- `rider:offers:{riderId}` (`HASH`) & `rider:offers_synced:{riderId}` — Cached active pending offers for `0`-DB `GET /offers` reads
+- `order:track:{orderId}` & `riderOffersStreamChannel` (`Pub/Sub`) — Real-time customer tracking (`snapshot`, `status`, `location` + ETA) and additive rider offer SSE notifications
+- `tomato-dispatch` (`BullMQ`) — Async `dispatch-order` (`jobId` deduplicated), 30s delayed `offer-timeout`, and `rediss://` TLS SNI support
 - `tomato:ratelimit:*` — Per-actor rate-limiting counters when `RATE_LIMIT_ENABLED=true`
 
 ## 4. Key Trade-Offs & Concurrency Guarantees
 
-1. **PostgreSQL (`pg`) SQL Transactions vs Heavy ORM**: Direct SQL gives deterministic control over `SELECT ... FOR UPDATE`, `pg_advisory_xact_lock`, partial unique indexes (`uq_dispatch_offers_accepted_order`), and single-row `LIMIT 1 FOR UPDATE OF r SKIP LOCKED` candidate reservation — preventing double assignment and over-capacity under parallel bursts.
-2. **Redis GEO + `last_seen` ZSET vs Relational GPS Writes**: Writing 5s rider GPS pings only to Redis (`O(log N)`) avoids PostgreSQL write amplification while enabling sub-millisecond radius queries and 60s offline detection.
-3. **BullMQ Delayed Jobs vs In-Memory `setTimeout` / DB Cron**: Delayed `offer-timeout` jobs survive process restarts and distribute cleanly across workers without polling PostgreSQL.
-4. **SSE + `redis.duplicate()` vs WebSockets**: Order tracking is server-to-client; SSE runs over standard HTTP (`X-Accel-Buffering: no`) without WebSocket upgrade fragility behind reverse proxies.
-5. **Actor-Keyed Rate Limiting + Env Toggle (`RATE_LIMIT_ENABLED`)**: Keying by JWT `actor.id` instead of IP ensures 100 simulated riders sharing one IP never hit false `429` limits while protecting expensive endpoints.
-6. **Grounded AI Support (`@google/genai`)**: Gemini must invoke read-only PostgreSQL/Redis tools (`get_order_status`, `get_dispatch_history`, `get_rider_location_and_eta`, `classify_delay_reason`) before answering, backed by a deterministic tool-grounded fallback if external API quota fails.
+1. **PostgreSQL (`pg`) PL/pgSQL & SQL Transactions vs Heavy ORM**: Single-round-trip PL/pgSQL functions (`fast_create_order_idempotent`, `fast_dispatch_offer`, `fast_accept_dispatch_offer`), partial unique indexes (`UNIQUE (order_id) WHERE status = 'ACCEPTED'`), and `LIMIT 1 FOR UPDATE OF r SKIP LOCKED` with post-lock live capacity re-verification prevent double assignment and over-capacity under parallel bursts.
+2. **Redis GEO + Lua + State Caches vs Relational GPS Writes**: Writing 5s rider GPS pings only to Redis (`O(log N)`) plus checking `rider:idle:{id}` / `rider:active_orders:{id}` avoids PostgreSQL write/read amplification while enabling sub-millisecond radius queries and 60s offline detection.
+3. **Hybrid BullMQ Delayed Jobs + Periodic 2-Second Sweeper**: BullMQ `offer-timeout` jobs handle exact 30s timeout cascades, while a 2s worker sweeper (`DISPATCH_SWEEP_MS=2000`) reconciles overdue pending offers (`expires_at <= NOW()`), recovers unassigned `READY` orders (without BullMQ retry pile-up, writing at most one `DISPATCH_NO_RIDER_AVAILABLE` event per waiting order), and releases `READY` orders (`releaseOfflinePrePickupOrders`) whose assigned rider went offline before pickup.
+4. **Shared `TrackingHub` Multiplexer + SSE vs Dedicated Per-Viewer Sockets**: One `redis.duplicate()` subscriber (`enableReadyCheck: false, enableAutoPipelining: false`) per API instance multiplexes `GET /api/orders/:id/track` and `GET /api/riders/:id/offers/stream` SSE connections without Redis socket exhaustion or missed snapshot-race events.
+5. **Same-Restaurant Route Batching Priority (Bonus)**: Inside `fast_dispatch_offer`, eligible nearby riders already holding an `ACCEPTED` or `READY` order at the same `restaurant_id` (and strictly below capacity) are prioritized ahead of equidistant/unbatched riders (`idx_orders_restaurant_batching`) and recorded with `batched: true` in `DISPATCH_OFFERED` metadata.
+6. **Actor-Keyed Rate Limiting + Env Toggle (`RATE_LIMIT_ENABLED`)**: Keying by JWT `actor.id` instead of IP ensures 100 simulated riders sharing one IP never hit false `429` limits while protecting expensive endpoints.
+7. **Grounded AI Support (`@google/genai`) + Safe Logging**: Gemini is enforced to execute at least one read-only PostgreSQL/Redis tool (`modelToolCalls > 0`) and match authoritative order status, falling back deterministically on zero-tool, contradictory, or timed-out responses (`LLM_TIMEOUT_MS`), while Pino's `redactRequestUrl` masks SSE `?token=` query credentials in logs.

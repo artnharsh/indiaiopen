@@ -236,7 +236,10 @@ describe('POST /api/support/ask & Grounded Tool Calling (M7)', () => {
   it('falls back cleanly if Gemini contradicts authoritative order status or times out', async () => {
     const { pool, redis } = createSupportMocks();
     const lyingRunner: LlmRunner = {
-      generateGroundedAnswer: vi.fn().mockResolvedValue('Your order status is DELIVERED!'),
+      generateGroundedAnswer: vi.fn(async ({ executeTool }) => {
+        await executeTool('get_order_status', { order_id: orderId });
+        return 'Your order status is DELIVERED!';
+      }),
     };
     const app = await buildApp({ env: testEnv, pool, redis, llmRunner: lyingRunner });
     const token = signActorToken({ id: customerId, role: 'customer' }, testEnv);
@@ -255,6 +258,31 @@ describe('POST /api/support/ask & Grounded Tool Calling (M7)', () => {
       grounded: true,
     });
     expect(res.json().answer).toContain('READY');
+
+    await app.close();
+  });
+
+  it('rejects an LLM answer that made zero tool calls and uses deterministic grounded fallback', async () => {
+    const { pool, redis } = createSupportMocks();
+    const zeroToolRunner: LlmRunner = {
+      generateGroundedAnswer: vi.fn().mockResolvedValue('Your order is READY and arriving soon.'),
+    };
+    const app = await buildApp({ env: testEnv, pool, redis, llmRunner: zeroToolRunner });
+    const token = signActorToken({ id: customerId, role: 'customer' }, testEnv);
+
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/support/ask',
+      headers: { authorization: `Bearer ${token}` },
+      payload: { order_id: orderId, question: 'Where is my order?' },
+    });
+
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toMatchObject({
+      status: 'READY',
+      provider: 'grounded-fallback',
+      grounded: true,
+    });
 
     await app.close();
   });

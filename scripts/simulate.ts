@@ -461,9 +461,10 @@ async function main(): Promise<void> {
     let deliveredOrders = ordersDelivered;
     let doubleAssignments = 0;
     let capacityViolations = 0;
+    let batchedOffers = 0;
 
     if (pool) {
-      const [deliveredRes, doubleAssignRes, overCapRes] = await Promise.all([
+      const [deliveredRes, doubleAssignRes, overCapRes, batchedRes] = await Promise.all([
         pool.query<{ cnt: string }>(
           "SELECT COUNT(*) AS cnt FROM orders WHERE status = 'DELIVERED'",
         ),
@@ -473,10 +474,14 @@ async function main(): Promise<void> {
         pool.query<{ id: string }>(
           'SELECT id FROM riders WHERE active_orders > capacity OR active_orders < 0',
         ),
+        pool.query<{ cnt: string }>(
+          `SELECT COUNT(*) AS cnt FROM order_events WHERE event_type = 'DISPATCH_OFFERED' AND (metadata->>'batched')::boolean IS TRUE`,
+        ),
       ]);
       deliveredOrders = Number(deliveredRes.rows[0]?.cnt ?? 0);
       doubleAssignments = doubleAssignRes.rows.length;
       capacityViolations = overCapRes.rows.length;
+      batchedOffers = Number(batchedRes.rows[0]?.cnt ?? 0);
     } else {
       let httpDelivered = 0;
       await runPool(createdOrderRefs, cfg.concurrency, async (ref) => {
@@ -500,6 +505,7 @@ async function main(): Promise<void> {
       rateLimitHits,
       doubleAssignments,
       capacityViolations,
+      batchedOffers,
       totalHttpRequests,
       httpReqPerSec: Number((totalHttpRequests / (elapsedMs / 1000)).toFixed(1)),
       ordersPerSecond: Number((cfg.orders / (elapsedMs / 1000)).toFixed(2)),

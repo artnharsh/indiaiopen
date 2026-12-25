@@ -39,12 +39,15 @@ export function parseRedisConnection(redisUrl: string): {
   username?: string;
   db?: number;
   enableReadyCheck: boolean;
+  tls?: { servername: string };
 } {
   const url = new URL(redisUrl);
+  const isTls = url.protocol === 'rediss:';
   return {
     host: url.hostname,
     port: url.port ? Number(url.port) : 6379,
     enableReadyCheck: false,
+    ...(isTls ? { tls: { servername: url.hostname } } : {}),
     ...(url.password ? { password: decodeURIComponent(url.password) } : {}),
     ...(url.username ? { username: decodeURIComponent(url.username) } : {}),
     ...(url.pathname && url.pathname.length > 1 ? { db: Number(url.pathname.slice(1)) || 0 } : {}),
@@ -56,7 +59,7 @@ export function createDispatchQueue(redisUrl: string): DispatchProducer {
     connection: parseRedisConnection(redisUrl),
     defaultJobOptions: {
       removeOnComplete: true,
-      removeOnFail: 100,
+      removeOnFail: true,
     },
   });
 
@@ -70,7 +73,7 @@ export function createDispatchQueue(redisUrl: string): DispatchProducer {
       await queue.add(
         'dispatch-order',
         { type: 'dispatch-order', orderId, retryCount, ...(coords ? { coords } : {}) },
-        delayMs > 0 ? { delay: delayMs } : undefined,
+        delayMs > 0 ? { delay: delayMs } : { jobId: `dispatch_${orderId}` },
       );
     },
 

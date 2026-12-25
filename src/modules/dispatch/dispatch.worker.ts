@@ -12,6 +12,7 @@ import {
 import {
   dispatchOrderToNearestRider,
   handleOfferTimeout,
+  releaseOfflinePrePickupOrders,
   sweepUnassignedReadyOrders,
 } from './dispatch.service.js';
 
@@ -72,6 +73,14 @@ export function startDispatchWorker(deps: {
     void Promise.all([
       pruneOfflineRiders(deps.redis, deps.env.RIDER_OFFLINE_SECONDS).catch((err) => {
         console.error('Offline rider sweep failed:', err);
+      }),
+      releaseOfflinePrePickupOrders(
+        deps.pool,
+        deps.redis,
+        deps.producer,
+        deps.env.RIDER_OFFLINE_SECONDS,
+      ).catch((err) => {
+        console.error('Pre-pickup offline rider release failed:', err);
       }),
       sweepUnassignedReadyOrders(deps.pool, deps.producer, deps.redis).catch((err) => {
         console.error('Unassigned READY order sweep failed:', err);

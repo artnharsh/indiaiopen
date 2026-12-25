@@ -6,10 +6,15 @@ import { signActorToken } from '../../src/shared/auth/jwt.js';
 import { buildApp } from '../../src/shared/http/app.js';
 import {
   acceptDispatchOffer,
+  dispatchOrderToNearestRider,
   getActiveRiderOffers,
   handleOfferTimeout,
+  releaseOfflinePrePickupOrders,
 } from '../../src/modules/dispatch/dispatch.service.js';
-import type { DispatchProducer } from '../../src/modules/dispatch/dispatch.queue.js';
+import {
+  parseRedisConnection,
+  type DispatchProducer,
+} from '../../src/modules/dispatch/dispatch.queue.js';
 import { AppError } from '../../src/shared/errors/app-error.js';
 
 const testEnv = loadEnv({
@@ -169,5 +174,99 @@ describe('Dispatch Offers & Concurrency Guards (M4)', () => {
     expect(offers).toEqual([{ offer_id: 'offer-valid', order_id: 'order-1' }]);
     expect(pool.query).not.toHaveBeenCalled();
     expect(redis.hdel).toHaveBeenCalledWith(`rider:offers:${riderId}`, 'offer-stale');
+  });
+
+  it('enables TLS for rediss:// URLs in parseRedisConnection and disables it for redis://', () => {
+    const plain = parseRedisConnection('redis://localhost:6379/0');
+    expect(plain).toMatchObject({ host: 'localhost', port: 6379, db: 0 });
+    expect((plain as { tls?: unknown }).tls).toBeUndefined();
+
+    const tlsConn = parseRedisConnection('rediss://user:pass@redis.example.com:6380/2');
+    expect(tlsConn).toMatchObject({
+      host: 'redis.example.com',
+      port: 6380,
+      username: 'user',
+      password: 'pass',
+      db: 2,
+      tls: { servername: 'redis.example.com' },
+    });
+  });
+
+  it('does not enqueue delayed retry chains when no rider is available (relies on sweeper)', async () => {
+    const producer: DispatchProducer = {
+      enqueueDispatchOrder: vi.fn().mockResolvedValue(undefined),
+      enqueueOfferTimeout: vi.fn().mockResolvedValue(undefined),
+      close: vi.fn().mockResolvedValue(undefined),
+    };
+    const pool = {
+      query: vi.fn(async (sql: string) => {
+        if (sql.includes('fast_dispatch_offer')) {
+          return {
+            rows: [
+              {
+                outcome: 'NO_RIDER_AVAILABLE',
+                offer_id: null,
+                rider_id: null,
+                expires_at_ms: null,
+              },
+            ],
+            rowCount: 1,
+          };
+        }
+        return { rows: [], rowCount: 0 };
+      }),
+    } as unknown as Pool;
+    const redis = {
+      eval: vi.fn().mockResolvedValue(['r-1', '0.5', '77.5946', '12.9716', String(Date.now())]),
+    } as unknown as Redis;
+
+    const result = await dispatchOrderToNearestRider(
+      pool,
+      redis,
+      testEnv,
+      producer,
+      'ord-no-rider',
+      0,
+      { lat: 12.9716, lng: 77.5946 },
+    );
+
+    expect(result).toEqual({ outcome: 'NO_RIDER_AVAILABLE' });
+    expect(producer.enqueueDispatchOrder).not.toHaveBeenCalled();
+    expect(pool.query).toHaveBeenCalledWith(
+      expect.stringContaining('NOT EXISTS'),
+      expect.arrayContaining(['ord-no-rider']),
+    );
+  });
+
+  it('releases pre-pickup READY order when assigned rider goes silent >= 60s and re-enqueues dispatch', async () => {
+    const producer: DispatchProducer = {
+      enqueueDispatchOrder: vi.fn().mockResolvedValue(undefined),
+      enqueueOfferTimeout: vi.fn().mockResolvedValue(undefined),
+      close: vi.fn().mockResolvedValue(undefined),
+    };
+    const client = {
+      query: vi.fn(async (sql: string) => {
+        if (sql.includes('UPDATE orders')) {
+          return { rows: [{ id: 'ord-stale' }], rowCount: 1 };
+        }
+        return { rows: [], rowCount: 1 };
+      }),
+      release: vi.fn(),
+    };
+    const pool = {
+      query: vi.fn().mockResolvedValue({
+        rows: [{ id: 'ord-stale', rider_id: 'rider-offline' }],
+        rowCount: 1,
+      }),
+      connect: vi.fn().mockResolvedValue(client),
+    } as unknown as Pool;
+    const redis = {
+      zmscore: vi.fn().mockResolvedValue([String(Date.now() - 120_000)]),
+      del: vi.fn().mockResolvedValue(1),
+    } as unknown as Redis;
+
+    const released = await releaseOfflinePrePickupOrders(pool, redis, producer, 60);
+    expect(released).toBe(1);
+    expect(producer.enqueueDispatchOrder).toHaveBeenCalledWith('ord-stale', 0, 0);
   });
 });

@@ -29,7 +29,7 @@ const envSchema = z.object({
   RIDER_OFFLINE_SECONDS: z.coerce.number().int().positive().default(60),
   PG_POOL_MAX: z.coerce.number().int().positive().default(35),
   DISPATCH_CONCURRENCY: z.coerce.number().int().positive().default(64),
-  DISPATCH_SWEEP_MS: z.coerce.number().int().positive().default(5000),
+  DISPATCH_SWEEP_MS: z.coerce.number().int().positive().default(2000),
   RATE_LIMIT_ENABLED: z.string().optional(),
   RATE_LIMIT_MAX: z.coerce.number().int().positive().default(3000),
   RATE_LIMIT_WINDOW_MS: z.coerce.number().int().positive().default(60000),

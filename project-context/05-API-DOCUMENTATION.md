@@ -4,7 +4,7 @@
 
 ## Global Conventions
 
-- **Authentication**: `Authorization: Bearer <jwt>` (`customer`, `restaurant`, `rider`, `admin`).
+- **Authentication**: `Authorization: Bearer <jwt>` (`customer`, `restaurant`, `rider`, `admin`). SSE endpoints (`/api/orders/:id/track`, `/api/riders/:id/offers/stream`) also accept `?token=<jwt>` for browser `EventSource` compatibility (redacted from HTTP request logs via `redactRequestUrl`).
 - **Error Envelope**:
   ```json
   {
@@ -18,6 +18,11 @@
   ```
 
 ## Required & Eval Contract Endpoints
+
+### 0. Root Info & Auth (`M1`)
+
+- **GET `/`** — Public service banner & links.
+- **POST `/api/auth/register`**, **POST `/api/auth/login`**, **GET `/api/auth/me`** — Credential auth (`scryptSync`) returning JWT tokens (`customer`, `restaurant`, `rider`, `admin`).
 
 ### 1. Eval Actors Seeding (Env-Gated: `ENABLE_EVAL_HOOKS=true`)
 
@@ -56,14 +61,16 @@
 - **POST `/api/payments/webhook`** _(Public, HMAC verified)_
   - Header: `X-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256(secret, "<t>.<raw body>")>`
   - Body: `{"id": string, "type": "payment.succeeded", "data": {"order_id": string, "amount": number}}`
-  - Rejects forged or replayed signatures; idempotently marks payment succeeded and advances order `PLACED -> ACCEPTED`.
+  - Rejects forged, replayed, or amount-mismatched (`order.total ± 0.01`) webhooks; idempotently marks payment succeeded and advances order `PLACED -> ACCEPTED`.
 
-### 6. AI Support (`M7`)
+### 6. AI Support & Ops (`M7`)
 
 - **POST `/api/support/ask`** _(Roles: `customer`, `admin`)_
-  - Answers `"where is my order?"` and `"why is it late?"` using grounded tool calls against live order/dispatch data, plus delay reason classification for ops.
+  - Answers `"where is my order?"` and `"why is it late?"` using grounded tool calls (`modelToolCalls > 0` enforced) against live order/dispatch data, plus deterministic fallback and delay reason classification.
+- **GET `/api/support/ops/delays`** _(Role: `admin`)_
+  - Returns ordered delay classification summary (`ORDER BY created_at ASC`).
 
 ### 7. Health & Docs
 
-- **GET `/health`** — Liveness & readiness (DB/Redis connectivity TBD in Day 1).
+- **GET `/health`** — Live PostgreSQL & Redis readiness check (`{status, postgres, redis}`).
 - **GET `/docs`** — Interactive OpenAPI / Swagger UI.
