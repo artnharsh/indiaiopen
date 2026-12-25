@@ -7,6 +7,7 @@ import { buildApp } from '../../src/shared/http/app.js';
 import { computeOrderEtaSeconds } from '../../src/modules/tracking/tracking.eta.js';
 import {
   getOrderTrackingSnapshot,
+  invalidateRiderTrackingCache,
   orderTrackChannel,
   publishTrackingForRiderMovement,
 } from '../../src/modules/tracking/tracking.service.js';
@@ -16,6 +17,7 @@ const testEnv = loadEnv({
   DATABASE_URL: 'postgres://tomato:tomato@localhost:5432/tomato_live',
   REDIS_URL: 'redis://localhost:6379',
   JWT_SECRET: 'test-jwt-secret-at-least-16-chars',
+  PAYMENT_WEBHOOK_SECRET: 'whsec_aiopen_r2_test',
 });
 
 describe('Live Tracking & Dynamic ETA (M5)', () => {
@@ -243,5 +245,69 @@ describe('Live Tracking & Dynamic ETA (M5)', () => {
     expect(snap.status).toBe('DELIVERED');
     expect(snap.eta_seconds).toBe(0);
     expect(snap.rider_location).toBeNull();
+  });
+
+  it('does not cache rider as idle when accept invalidates cache during an in-flight GPS ping query', async () => {
+    const riderId = '22222222-2222-4222-8222-222222222222';
+    const kv = new Map<string, string>();
+
+    const redis = {
+      mget: vi.fn(async (...keys: string[]) => keys.map((k) => kv.get(k) ?? null)),
+      set: vi.fn(async (key: string, val: string) => {
+        kv.set(key, val);
+        return 'OK';
+      }),
+      del: vi.fn(async (...keys: string[]) => {
+        for (const k of keys) kv.delete(k);
+        return keys.length;
+      }),
+      incr: vi.fn(async (key: string) => {
+        const next = Number(kv.get(key) ?? '0') + 1;
+        kv.set(key, String(next));
+        return next;
+      }),
+      expire: vi.fn().mockResolvedValue(1),
+      eval: vi.fn(
+        async (
+          _lua: string,
+          _numKeys: number,
+          targetKey: string,
+          verKey: string,
+          expectedVer: string,
+          val: string,
+        ) => {
+          const cur = kv.get(verKey) ?? '';
+          if (cur === expectedVer) {
+            kv.set(targetKey, val);
+            return 'OK';
+          }
+          return 0;
+        },
+      ),
+    } as unknown as Redis;
+
+    let resumeQuery!: () => void;
+    const pool = {
+      query: vi.fn(
+        () =>
+          new Promise((resolve) => {
+            resumeQuery = () => resolve({ rows: [], rowCount: 0 });
+          }),
+      ),
+    } as unknown as Pool;
+
+    const pingPromise = publishTrackingForRiderMovement(pool, redis, {
+      riderId,
+      lat: 12.98,
+      lng: 77.6,
+      updatedAtMs: 1_700_000_000_000,
+    });
+
+    await new Promise((r) => setTimeout(r, 10));
+    await invalidateRiderTrackingCache(redis, riderId);
+    resumeQuery();
+    await pingPromise;
+
+    expect(kv.get(`rider:idle:${riderId}`)).toBeUndefined();
   });
 });

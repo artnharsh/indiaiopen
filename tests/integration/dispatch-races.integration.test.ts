@@ -40,6 +40,7 @@ describe('G1 Integration Tests: Dispatch Races, Timeouts, Webhooks & Idempotency
       NODE_ENV: 'test',
       ENABLE_EVAL_HOOKS: 'true',
       RATE_LIMIT_ENABLED: 'false',
+      PAYMENT_WEBHOOK_SECRET: process.env.PAYMENT_WEBHOOK_SECRET ?? 'whsec_aiopen_r2_test',
       OFFER_TIMEOUT_SECONDS: '1',
       RIDER_OFFLINE_SECONDS: '60',
     });
@@ -66,10 +67,11 @@ describe('G1 Integration Tests: Dispatch Races, Timeouts, Webhooks & Idempotency
   async function cleanupAllState() {
     await pool.query('TRUNCATE users CASCADE');
     await cleanupQueue.drain(true);
-    const [posKeys, idleKeys, activeKeys, offerKeys, syncedKeys] = await Promise.all([
+    const [posKeys, idleKeys, activeKeys, cacheVerKeys, offerKeys, syncedKeys] = await Promise.all([
       redis.keys('rider:pos:*'),
       redis.keys('rider:idle:*'),
       redis.keys('rider:active_orders:*'),
+      redis.keys('rider:cache_ver:*'),
       redis.keys('rider:offers:*'),
       redis.keys('rider:offers_synced:*'),
     ]);
@@ -79,6 +81,7 @@ describe('G1 Integration Tests: Dispatch Races, Timeouts, Webhooks & Idempotency
       ...posKeys,
       ...idleKeys,
       ...activeKeys,
+      ...cacheVerKeys,
       ...offerKeys,
       ...syncedKeys,
     ];
@@ -655,9 +658,10 @@ describe('G1 Integration Tests: Dispatch Races, Timeouts, Webhooks & Idempotency
   }, 15000);
 
   it('maintains strict consistency under concurrent accept vs cancel races', async () => {
-    const { riders, restaurants, customers } = await seedActors(2, 1, 8, 2);
+    const { riders, restaurants, customers } = await seedActors(2, 1, 1, 2);
     const rider = riders[0]!;
     const rest = restaurants[0]!;
+    const cust = customers[0]!;
 
     await app.inject({
       method: 'POST',
@@ -666,8 +670,7 @@ describe('G1 Integration Tests: Dispatch Races, Timeouts, Webhooks & Idempotency
       payload: { lat: 12.9716, lng: 77.5946 },
     });
 
-    for (let i = 0; i < 8; i++) {
-      const cust = customers[i]!;
+    for (let i = 0; i < 40; i++) {
       const ord = (
         await app.inject({
           method: 'POST',
@@ -733,7 +736,7 @@ describe('G1 Integration Tests: Dispatch Races, Timeouts, Webhooks & Idempotency
       [rider.id],
     );
     expect(stats.rows[0]?.active_orders).toBe(Number(activeAssigned.rows[0]?.cnt));
-  }, 20000);
+  }, 30000);
 
   it('prioritizes same-restaurant batching when a rider already holds an active order at that restaurant', async () => {
     const { riders, restaurants, customers } = await seedActors(2, 1, 2, 2);
@@ -867,10 +870,23 @@ describe('G1 Integration Tests: Dispatch Races, Timeouts, Webhooks & Idempotency
     expect(offers2).toHaveLength(1);
     expect(offers2[0]!.order_id).toBe(ord.id);
 
-    const oldRiderRow = await pool.query<{ active_orders: number }>(
-      'SELECT active_orders FROM riders WHERE id = $1',
-      [silentRider.id],
-    );
+    const accept2Res = await app.inject({
+      method: 'POST',
+      url: `/api/riders/${backupRider.id}/offers/${offers2[0]!.offer_id}/accept`,
+      headers: { authorization: `Bearer ${backupRider.token}` },
+    });
+    expect(accept2Res.statusCode).toBe(200);
+    expect(accept2Res.json().order.rider_id).toBe(backupRider.id);
+
+    const [oldRiderRow, newRiderRow] = await Promise.all([
+      pool.query<{ active_orders: number }>('SELECT active_orders FROM riders WHERE id = $1', [
+        silentRider.id,
+      ]),
+      pool.query<{ active_orders: number }>('SELECT active_orders FROM riders WHERE id = $1', [
+        backupRider.id,
+      ]),
+    ]);
     expect(oldRiderRow.rows[0]?.active_orders).toBe(0);
+    expect(newRiderRow.rows[0]?.active_orders).toBe(1);
   }, 15000);
 });

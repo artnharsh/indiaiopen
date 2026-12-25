@@ -130,6 +130,10 @@ export function riderActiveOrdersKey(riderId: string): string {
   return `rider:active_orders:${riderId}`;
 }
 
+export function riderCacheVerKey(riderId: string): string {
+  return `rider:cache_ver:${riderId}`;
+}
+
 const FIND_NEARBY_ONLINE_RIDERS_LUA = `
 local raw = redis.call('GEOSEARCH', KEYS[1], 'FROMLONLAT', ARGV[1], ARGV[2], 'BYRADIUS', ARGV[3], 'km', 'ASC', 'WITHDIST', 'WITHCOORD', 'COUNT', ARGV[4])
 if #raw == 0 then

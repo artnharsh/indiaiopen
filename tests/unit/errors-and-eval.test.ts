@@ -11,6 +11,7 @@ function createMockDeps(enableEvalHooks = true) {
     DATABASE_URL: 'postgres://tomato:tomato@localhost:5432/tomato_live',
     REDIS_URL: 'redis://localhost:6379',
     JWT_SECRET: 'test-jwt-secret-at-least-16-chars',
+    PAYMENT_WEBHOOK_SECRET: 'whsec_aiopen_r2_test',
     ENABLE_EVAL_HOOKS: enableEvalHooks ? 'true' : 'false',
   });
 
@@ -111,5 +112,16 @@ describe('HTTP Foundation, Error Envelope & Eval Hooks', () => {
       '/api/riders/123/offers/stream?foo=1&token=[REDACTED]',
     );
     expect(redactRequestUrl('/api/orders/123')).toBe('/api/orders/123');
+  });
+
+  it('requires PAYMENT_WEBHOOK_SECRET in environment without falling back to a default', () => {
+    expect(() =>
+      loadEnv({
+        NODE_ENV: 'production',
+        DATABASE_URL: 'postgres://tomato:tomato@localhost:5432/tomato_live',
+        REDIS_URL: 'redis://localhost:6379',
+        JWT_SECRET: 'prod-jwt-secret-at-least-16-chars',
+      }),
+    ).toThrow(/PAYMENT_WEBHOOK_SECRET/);
   });
 });

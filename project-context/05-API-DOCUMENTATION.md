@@ -66,9 +66,9 @@
 ### 6. AI Support & Ops (`M7`)
 
 - **POST `/api/support/ask`** _(Roles: `customer`, `admin`)_
-  - Answers `"where is my order?"` and `"why is it late?"` using grounded tool calls (`modelToolCalls > 0` enforced) against live order/dispatch data, plus deterministic fallback and delay reason classification.
+  - Answers `"where is my order?"` and `"why is it late?"` using grounded tool calls (`modelToolCalls > 0` enforced + explicit status-phrase check on `status is X` / `currently X` / `state is X`) against live order/dispatch data, plus deterministic fallback and delay reason classification.
 - **GET `/api/support/ops/delays`** _(Role: `admin`)_
-  - Returns ordered delay classification summary (`ORDER BY created_at ASC`).
+  - Returns ordered delay classification summary (`ORDER BY created_at ASC`). Requires an admin token (e.g. `admin@tomato.local` seeded with private `ADMIN_SEED_PASSWORD`, or signed `admin` JWT).
 
 ### 7. Health & Docs
 

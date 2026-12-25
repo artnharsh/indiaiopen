@@ -133,13 +133,12 @@ export async function getUserProfile(pool: Pool, userId: string): Promise<AuthUs
 }
 
 export async function seedDemoUsers(pool: Pool, env: Env): Promise<void> {
-  const passwordHash = hashPassword(env.DEMO_USER_PASSWORD);
+  const demoPasswordHash = hashPassword(env.DEMO_USER_PASSWORD);
   const demoAccounts: Array<{
     email: string;
-    role: Role;
+    role: 'customer' | 'restaurant' | 'rider';
     name: string;
   }> = [
-    { email: 'admin@tomato.local', role: 'admin', name: 'Demo Ops Admin' },
     { email: 'customer@tomato.local', role: 'customer', name: 'Demo Customer' },
     { email: 'restaurant@tomato.local', role: 'restaurant', name: 'Demo Restaurant' },
     { email: 'rider@tomato.local', role: 'rider', name: 'Demo Rider' },
@@ -153,7 +152,7 @@ export async function seedDemoUsers(pool: Pool, env: Env): Promise<void> {
          VALUES ($1, $2, $3, $4, $5)
          ON CONFLICT (email) DO NOTHING
          RETURNING id`,
-        [id, acc.role, acc.name, acc.email, passwordHash],
+        [id, acc.role, acc.name, acc.email, demoPasswordHash],
       );
 
       if (inserted.rowCount && inserted.rows[0]) {
@@ -170,6 +169,18 @@ export async function seedDemoUsers(pool: Pool, env: Env): Promise<void> {
           );
         }
       }
+    }
+
+    if (env.ADMIN_SEED_PASSWORD) {
+      const adminPasswordHash = hashPassword(env.ADMIN_SEED_PASSWORD);
+      await client.query(
+        `INSERT INTO users (id, role, name, email, password_hash)
+         VALUES ($1, $2, $3, $4, $5)
+         ON CONFLICT (email) DO UPDATE
+           SET role = 'admin',
+               password_hash = EXCLUDED.password_hash`,
+        [randomUUID(), 'admin', 'Ops Admin', 'admin@tomato.local', adminPasswordHash],
+      );
     }
   });
 }

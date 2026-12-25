@@ -22,6 +22,7 @@ const testEnv = loadEnv({
   DATABASE_URL: 'postgres://tomato:tomato@localhost:5432/tomato_live',
   REDIS_URL: 'redis://localhost:6379',
   JWT_SECRET: 'test-jwt-secret-at-least-16-chars',
+  PAYMENT_WEBHOOK_SECRET: 'whsec_aiopen_r2_test',
 });
 
 describe('Dispatch Offers & Concurrency Guards (M4)', () => {
@@ -267,6 +268,10 @@ describe('Dispatch Offers & Concurrency Guards (M4)', () => {
 
     const released = await releaseOfflinePrePickupOrders(pool, redis, producer, 60);
     expect(released).toBe(1);
+    expect(client.query).toHaveBeenCalledWith(
+      expect.stringContaining(`UPDATE dispatch_offers SET status = 'CANCELLED'`),
+      ['ord-stale'],
+    );
     expect(producer.enqueueDispatchOrder).toHaveBeenCalledWith('ord-stale', 0, 0);
   });
 });

@@ -3,7 +3,12 @@ import type { Redis } from 'ioredis';
 import type { AuthActor } from '../../shared/auth/jwt.js';
 import { AppError } from '../../shared/errors/app-error.js';
 import { assertOrderOwnership, type OrderStatus } from '../orders/orders.state-machine.js';
-import { getRiderLocation, riderActiveOrdersKey, riderIdleKey } from '../riders/riders.location.js';
+import {
+  getRiderLocation,
+  riderActiveOrdersKey,
+  riderCacheVerKey,
+  riderIdleKey,
+} from '../riders/riders.location.js';
 import { computeOrderEtaSeconds } from './tracking.eta.js';
 
 export function orderTrackChannel(orderId: string): string {
@@ -233,12 +238,68 @@ interface CachedActiveRiderOrder {
   rest_lng: number;
 }
 
+const SET_IF_VERSION_MATCHES_LUA = `
+local cur = redis.call('GET', KEYS[2]) or ''
+if cur == ARGV[1] then
+  return redis.call('SET', KEYS[1], ARGV[2], 'EX', tonumber(ARGV[3]))
+end
+return 0
+`;
+
+async function setCacheWithVersionGuard(
+  redis: Redis,
+  targetKey: string,
+  verKey: string,
+  expectedVer: string,
+  value: string,
+  ttlSeconds: number,
+): Promise<void> {
+  if (typeof redis.eval === 'function') {
+    await redis
+      .eval(
+        SET_IF_VERSION_MATCHES_LUA,
+        2,
+        targetKey,
+        verKey,
+        expectedVer,
+        value,
+        String(ttlSeconds),
+      )
+      .catch(() => {});
+    return;
+  }
+  if (typeof redis.set === 'function') {
+    await redis.set(targetKey, value, 'EX', ttlSeconds).catch(() => {});
+  }
+}
+
 export async function invalidateRiderTrackingCache(
   redis: Redis | undefined,
   riderId: string | null | undefined,
 ): Promise<void> {
-  if (!redis || !riderId || typeof redis.del !== 'function') return;
-  await redis.del(riderIdleKey(riderId), riderActiveOrdersKey(riderId)).catch(() => {});
+  if (!redis || !riderId) return;
+  const idleKey = riderIdleKey(riderId);
+  const activeKey = riderActiveOrdersKey(riderId);
+  const verKey = riderCacheVerKey(riderId);
+
+  if (typeof redis.pipeline === 'function') {
+    const pipeline = redis.pipeline();
+    pipeline.del(idleKey, activeKey);
+    pipeline.incr(verKey);
+    pipeline.expire(verKey, 120);
+    await pipeline.exec().catch(() => {});
+    return;
+  }
+
+  if (typeof redis.del === 'function') {
+    await redis.del(idleKey, activeKey).catch(() => {});
+  }
+  if (typeof redis.incr === 'function') {
+    await redis.incr(verKey).catch(() => {});
+  }
+  if (typeof redis.expire === 'function') {
+    await redis.expire(verKey, 120).catch(() => {});
+  }
 }
 
 export async function publishTrackingForRiderMovement(
@@ -248,10 +309,13 @@ export async function publishTrackingForRiderMovement(
 ): Promise<void> {
   const idleKey = riderIdleKey(event.riderId);
   const activeKey = riderActiveOrdersKey(event.riderId);
+  const verKey = riderCacheVerKey(event.riderId);
   let rows: CachedActiveRiderOrder[] | null = null;
+  let verBefore = '';
 
   if (typeof redis.mget === 'function') {
-    const [isIdle, cachedJson] = await redis.mget(idleKey, activeKey);
+    const [isIdle, cachedJson, rawVer] = await redis.mget(idleKey, activeKey, verKey);
+    verBefore = rawVer ?? '';
     if (isIdle === '1') {
       return;
     }
@@ -281,15 +345,11 @@ export async function publishTrackingForRiderMovement(
     rows = activeOrders.rows;
 
     if (rows.length === 0) {
-      if (typeof redis.set === 'function') {
-        await redis.set(idleKey, '1', 'EX', 30);
-      }
+      await setCacheWithVersionGuard(redis, idleKey, verKey, verBefore, '1', 30);
       return;
     }
 
-    if (typeof redis.set === 'function') {
-      await redis.set(activeKey, JSON.stringify(rows), 'EX', 15);
-    }
+    await setCacheWithVersionGuard(redis, activeKey, verKey, verBefore, JSON.stringify(rows), 15);
   }
 
   if (rows.length === 0) {

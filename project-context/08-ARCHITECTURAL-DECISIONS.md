@@ -72,11 +72,11 @@
 - **Alternatives Considered**: Poll-only Postgres joins on `/offers` and every 5s GPS ping; single-core Node process.
 - **Reason**: Keeps Redis Pub/Sub subscribers safe under 100+ concurrent SSE connects (`ERR Can't execute 'info'` prevention), drops repeated polling/tracking DB reads to zero, removes polling delays for real-time rider clients while keeping `GET /api/riders/:id/offers` intact, and prevents Postgres connection exhaustion across clustered processes.
 
-## ADR-013: Same-Restaurant Route Batching Priority (Bonus)
+## ADR-013: Same-Restaurant Batching Priority (Bonus)
 
 - **Decision**: Extend `fast_dispatch_offer` (`migrations/007_batching_and_offline_idx.sql`, partial index `idx_orders_restaurant_batching`) to prioritize eligible nearby riders who already hold an `ACCEPTED` or `READY` order at the same `restaurant_id` ahead of unbatched riders (`ORDER BY (br.rider_id IS NULL) ASC, cand.dist_rank ASC`).
-- **Alternatives Considered**: Pure distance-only ordering ignoring existing active pickup stops.
-- **Reason**: Consolidates two pickups from the same kitchen onto one rider with zero extra dispatch latency, still strictly respecting `active_orders + pending_offers < capacity` under `FOR UPDATE OF r SKIP LOCKED` + post-lock re-verification.
+- **Alternatives Considered**: Pure distance-only ordering ignoring existing active pickup stops; multi-stop route optimization across arbitrary restaurants.
+- **Reason**: Consolidates pickups from the same restaurant onto one rider with zero extra dispatch latency while strictly respecting `active_orders + pending_offers < capacity`. Deliberately scoped to same-restaurant batching rather than multi-stop ETA route optimization.
 
 ## ADR-014: Retry-Free Waiting Recovery & Pre-Pickup Offline Rider Release
 
@@ -86,6 +86,12 @@
 
 ## ADR-015: Managed `rediss://` TLS, Secret-Redacted Logs & Zero-Tool LLM Guard
 
-- **Decision**: Enable TLS SNI (`tls: { servername: url.hostname }`) for `rediss://` URLs in `parseRedisConnection`, scrub `?token=` query values via Pino `serializers.req` (`redactRequestUrl`), reject LLM responses with `modelToolCalls === 0` into `grounded-fallback`, and prune finished BullMQ jobs (`removeOnComplete: true, removeOnFail: true`).
-- **Alternatives Considered**: Unencrypted/SNI-less BullMQ Redis options, default Pino URL logging, trusting LLM text when tools were skipped.
-- **Reason**: Ensures Render/Upstash managed TLS Redis compatibility, prevents JWT leakage via SSE `?token=` query params in stdout logs, and guarantees `POST /api/support/ask` never serves ungrounded model hallucinations.
+- **Decision**: Enable TLS SNI (`tls: { servername: url.hostname }`) for `rediss://` URLs in `parseRedisConnection`, scrub `?token=` query values via Pino `serializers.req` (`redactRequestUrl`), reject LLM responses with `modelToolCalls === 0` into `grounded-fallback`, prune finished BullMQ jobs (`removeOnComplete: true, removeOnFail: true`), require `PAYMENT_WEBHOOK_SECRET` from environment with no source default, and gate `admin@tomato.local` seeding behind private `ADMIN_SEED_PASSWORD`.
+- **Alternatives Considered**: Unencrypted/SNI-less BullMQ Redis options, default Pino URL logging, trusting LLM text when tools were skipped, hardcoded secret/admin password fallbacks.
+- **Reason**: Ensures Render/Upstash managed TLS Redis compatibility, prevents JWT leakage via SSE `?token=` query params and public admin takeover on deployed demo instances, and guarantees `POST /api/support/ask` never serves ungrounded model responses when tools were skipped.
+
+## ADR-016: Unified `orders`-First Lock Ordering (`008_accept_lock_order.sql`), Atomic Offer Reassignment & Cache Version Guard
+
+- **Decision**: Acquire `FOR UPDATE` on `orders` first inside `fast_accept_dispatch_offer` (`migrations/008_accept_lock_order.sql`) matching `transitionOrderStatus`, cancel the prior `ACCEPTED` offer row inside `releaseOfflinePrePickupOrders`'s transaction before re-dispatching, remove duplicate `005` migration, and guard Redis tracking `rider:idle:{id}` / `rider:active_orders:{id}` writes with a Lua CAS check against `rider:cache_ver:{id}`.
+- **Alternatives Considered**: Retrying `40P01` deadlocks in application code; relying on bare `DEL` invalidation without version checks.
+- **Reason**: Eliminates ABBA `dispatch_offers <-> orders` deadlocks under concurrent accept-vs-cancel races, satisfies `uq_dispatch_offers_accepted_order` when re-assigning an offline pre-pickup rider's order, and prevents in-flight idle GPS pings from overwriting concurrent order acceptance invalidations.

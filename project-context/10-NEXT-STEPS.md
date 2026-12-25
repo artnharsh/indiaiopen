@@ -2,10 +2,9 @@
 
 ## Immediate Next Steps
 
-1. **Commit Final Audit & Batching Checkpoint**: Commit all P0 + P1 + Same-Restaurant Batching changes (`migrations/002`–`007`, `src/cluster.ts`, `.github/workflows/ci.yml`, expanded tests, docs) and push to the public GitHub repository so GitHub Actions CI runs green.
+1. **Commit Final Audit & Batching Checkpoint**: Commit all security, deadlock, tracking-race, offline-reassignment, and same-restaurant batching changes (`migrations/001`–`008` without duplicate `005`, `src/cluster.ts`, `.github/workflows/ci.yml`, tests, docs) and push to the public GitHub repository so GitHub Actions CI passes.
 2. **Live Deployment & Final Submission Check**:
    - Confirm the GitHub repository is **public** and CI passes on `main`.
-   - Deploy with `ENABLE_EVAL_HOOKS=true`, `PAYMENT_WEBHOOK_SECRET=whsec_aiopen_r2_test`, `RATE_LIMIT_MAX=3000`, `AUTO_MIGRATE=true`, `PG_POOL_MAX=35`, `DISPATCH_SWEEP_MS=2000` (or run `npm run start:cluster` on multi-core VPS).
-     - `GEMINI_API_KEY=<your-key>`
-     - `AUTO_MIGRATE=true` and `ENABLE_EMBEDDED_WORKER=true` (if deploying as a single web service; keep `false` if running separate API + Worker services).
-   - Open `<live-url>/`, `<live-url>/health`, and `<live-url>/docs` in an **incognito window** and smoke-test `POST /api/auth/login` (never run `npm test:integration` or `scripts/simulate.ts` against a production DB because they truncate test tables).
+   - Deploy on a non-sleeping host with explicit `PAYMENT_WEBHOOK_SECRET=whsec_aiopen_r2_test`, private `ADMIN_SEED_PASSWORD`, strong `JWT_SECRET`, `ENABLE_EVAL_HOOKS=true`, `RATE_LIMIT_MAX=3000`, `AUTO_MIGRATE=true`, `PG_POOL_MAX=35`, `DISPATCH_SWEEP_MS=2000` (plus `ENABLE_EMBEDDED_WORKER=true` if single-container).
+     - Add the verified live URL to `README.md` once deployed.
+     - Run a full end-to-end order lifecycle against the live URL from outside the host, and verify `/`, `/health`, and `/docs` in an **incognito window** (never run `npm test:integration` or `scripts/simulate.ts` against a production DB because they truncate test tables).

@@ -12,6 +12,7 @@ const testEnv = loadEnv({
   DATABASE_URL: 'postgres://tomato:tomato@localhost:5432/tomato_live',
   REDIS_URL: 'redis://localhost:6379',
   JWT_SECRET: 'test-jwt-secret-at-least-16-chars',
+  PAYMENT_WEBHOOK_SECRET: 'whsec_aiopen_r2_test',
 });
 
 describe('Delay Classifier (M7 Ops)', () => {

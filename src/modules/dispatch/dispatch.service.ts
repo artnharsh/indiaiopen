@@ -255,6 +255,11 @@ export async function releaseOfflinePrePickupOrders(
          WHERE id = $1`,
         [row.rider_id],
       );
+      await client.query(
+        `UPDATE dispatch_offers SET status = 'CANCELLED', responded_at = NOW()
+         WHERE order_id = $1 AND status = 'ACCEPTED'`,
+        [row.id],
+      );
       await recordOrderEvent(client, row.id, 'RIDER_OFFLINE_REASSIGNED', {
         previous_rider_id: row.rider_id,
       });

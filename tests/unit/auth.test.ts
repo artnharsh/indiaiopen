@@ -3,6 +3,7 @@ import type { Pool } from 'pg';
 import type { Redis } from 'ioredis';
 import { loadEnv } from '../../src/config/env.js';
 import { assertActorOrAdmin, signActorToken, verifyActorToken } from '../../src/shared/auth/jwt.js';
+import { seedDemoUsers } from '../../src/modules/auth/auth.service.js';
 import { hashPassword, verifyPassword } from '../../src/shared/auth/password.js';
 import { AppError } from '../../src/shared/errors/app-error.js';
 import { buildApp } from '../../src/shared/http/app.js';
@@ -12,6 +13,7 @@ const testEnv = loadEnv({
   DATABASE_URL: 'postgres://tomato:tomato@localhost:5432/tomato_live',
   REDIS_URL: 'redis://localhost:6379',
   JWT_SECRET: 'test-jwt-secret-at-least-16-chars',
+  PAYMENT_WEBHOOK_SECRET: 'whsec_aiopen_r2_test',
   ENABLE_EVAL_HOOKS: 'true',
 });
 
@@ -116,5 +118,54 @@ describe('JWT Auth, Password Hashing & Login/Register', () => {
     expect(me.json().email).toBe('alice@example.com');
 
     await app.close();
+  });
+
+  it('skips admin seeding without ADMIN_SEED_PASSWORD and hashes admin separately when provided', async () => {
+    const inserted = new Map<string, { role: string; password_hash: string }>();
+    const client = {
+      query: vi.fn(async (sql: string, params?: unknown[]) => {
+        if (sql.includes('INSERT INTO users')) {
+          const email = String(params?.[3]);
+          inserted.set(email, {
+            role: String(params?.[1]),
+            password_hash: String(params?.[4]),
+          });
+          return { rows: [{ id: String(params?.[0]) }], rowCount: 1 };
+        }
+        return { rows: [], rowCount: 1 };
+      }),
+      release: vi.fn(),
+    };
+    const pool = { connect: vi.fn().mockResolvedValue(client) } as unknown as Pool;
+
+    const noAdminEnv = loadEnv({
+      NODE_ENV: 'test',
+      DATABASE_URL: 'postgres://tomato:tomato@localhost:5432/tomato_live',
+      REDIS_URL: 'redis://localhost:6379',
+      JWT_SECRET: 'test-jwt-secret-at-least-16-chars',
+      PAYMENT_WEBHOOK_SECRET: 'whsec_aiopen_r2_test',
+      DEMO_USER_PASSWORD: 'DemoPassword!2026',
+    });
+
+    await seedDemoUsers(pool, noAdminEnv);
+    expect(inserted.has('admin@tomato.local')).toBe(false);
+    expect(inserted.has('customer@tomato.local')).toBe(true);
+
+    inserted.clear();
+    const withAdminEnv = loadEnv({
+      NODE_ENV: 'test',
+      DATABASE_URL: 'postgres://tomato:tomato@localhost:5432/tomato_live',
+      REDIS_URL: 'redis://localhost:6379',
+      JWT_SECRET: 'test-jwt-secret-at-least-16-chars',
+      PAYMENT_WEBHOOK_SECRET: 'whsec_aiopen_r2_test',
+      DEMO_USER_PASSWORD: 'DemoPassword!2026',
+      ADMIN_SEED_PASSWORD: 'PrivateAdminPass!99',
+    });
+
+    await seedDemoUsers(pool, withAdminEnv);
+    const adminRow = inserted.get('admin@tomato.local');
+    expect(adminRow).toBeDefined();
+    expect(verifyPassword('PrivateAdminPass!99', adminRow!.password_hash)).toBe(true);
+    expect(verifyPassword('DemoPassword!2026', adminRow!.password_hash)).toBe(false);
   });
 });

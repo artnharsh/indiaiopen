@@ -22,7 +22,7 @@ const envSchema = z.object({
     .string()
     .optional()
     .transform((val) => val === 'true' || val === '1'),
-  PAYMENT_WEBHOOK_SECRET: z.string().min(1).default('whsec_aiopen_r2_test'),
+  PAYMENT_WEBHOOK_SECRET: z.string().min(1),
   PAYMENT_WEBHOOK_TOLERANCE_SECONDS: z.coerce.number().int().positive().default(300),
   DISPATCH_RADIUS_KM: z.coerce.number().positive().default(5),
   OFFER_TIMEOUT_SECONDS: z.coerce.number().int().positive().default(30),
@@ -39,6 +39,10 @@ const envSchema = z.object({
     .optional()
     .transform((val) => val === 'true' || val === '1'),
   DEMO_USER_PASSWORD: z.string().min(6).default('TomatoDemo!2026'),
+  ADMIN_SEED_PASSWORD: z.preprocess(
+    (val) => (typeof val === 'string' && val.trim() === '' ? undefined : val),
+    z.string().min(8).optional(),
+  ),
   GEMINI_API_KEY: z.string().optional().default(''),
   GEMINI_MODEL: z.string().optional().default('gemini-3.5-flash-lite'),
 });

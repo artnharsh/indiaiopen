@@ -7,9 +7,11 @@ async function main(): Promise<void> {
   const pool = createDbPool(env.DATABASE_URL);
   try {
     await seedDemoUsers(pool, env);
-    console.log(
-      'Seeded demo accounts: admin@tomato.local, customer@tomato.local, restaurant@tomato.local, rider@tomato.local',
-    );
+    const seeded = ['customer@tomato.local', 'restaurant@tomato.local', 'rider@tomato.local'];
+    if (env.ADMIN_SEED_PASSWORD) {
+      seeded.unshift('admin@tomato.local');
+    }
+    console.log(`Seeded demo accounts: ${seeded.join(', ')}`);
   } finally {
     await pool.end();
   }
