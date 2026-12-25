@@ -91,14 +91,17 @@ const SUPPORT_FUNCTION_DECLARATIONS: FunctionDeclaration[] = [
   },
 ];
 
-const SYSTEM_INSTRUCTION = [
-  'You are Tomato Live customer and operations support assistant.',
-  'STRICT GROUNDING RULES:',
-  '1. NEVER invent, guess, or assume any order status, rider assignment, payment status, or ETA.',
-  '2. ALWAYS call the provided tools to read real live order, dispatch, and rider tracking state before answering.',
-  '3. Only state statuses, rider details, delay reasons, and ETA numbers directly returned by tool calls.',
-  '4. Keep answers concise, clear, and factual.',
-].join('\n');
+function buildSystemInstruction(env: Env): string {
+  return [
+    'You are Tomato Live customer and operations support assistant.',
+    'STRICT GROUNDING RULES:',
+    '1. NEVER invent, guess, or assume any live order status, rider assignment, payment status, or ETA.',
+    '2. ALWAYS call the provided tools to read real live order, dispatch, and rider tracking state before answering.',
+    '3. Only report live statuses, rider details, delay reasons, and ETA numbers directly returned by tool calls.',
+    `4. ONLY if the user specifically asks when or how a rider is assigned, briefly explain Tomato Live dispatch policy after stating the live order state: dispatch starts automatically once the restaurant marks an order ready for pickup, offering to the nearest available online rider within ${env.DISPATCH_RADIUS_KM} km (${env.OFFER_TIMEOUT_SECONDS}-second acceptance window). Do NOT include dispatch mechanics when the user only asks about order status or rider info.`,
+    '5. Answer only what was asked; keep replies concise, customer-friendly, and free of raw internal JSON keys like total_offers.',
+  ].join('\n');
+}
 
 export function createGeminiRunner(env: Env): LlmRunner | null {
   if (!env.GEMINI_API_KEY) {
@@ -106,6 +109,7 @@ export function createGeminiRunner(env: Env): LlmRunner | null {
   }
 
   const ai = new GoogleGenAI({ apiKey: env.GEMINI_API_KEY });
+  const systemInstruction = buildSystemInstruction(env);
 
   return {
     async generateGroundedAnswer({ question, orderId, executeTool }): Promise<string> {
@@ -125,7 +129,7 @@ export function createGeminiRunner(env: Env): LlmRunner | null {
           model: env.GEMINI_MODEL,
           contents,
           config: {
-            systemInstruction: SYSTEM_INSTRUCTION,
+            systemInstruction,
             temperature: 0.1,
             tools: [{ functionDeclarations: SUPPORT_FUNCTION_DECLARATIONS }],
           },
