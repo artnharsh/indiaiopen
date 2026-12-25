@@ -10,6 +10,7 @@ import {
   getActiveRiderOffers,
   handleOfferTimeout,
   releaseOfflinePrePickupOrders,
+  sweepUnassignedReadyOrders,
 } from '../../src/modules/dispatch/dispatch.service.js';
 import {
   parseRedisConnection,
@@ -273,5 +274,83 @@ describe('Dispatch Offers & Concurrency Guards (M4)', () => {
       ['ord-stale'],
     );
     expect(producer.enqueueDispatchOrder).toHaveBeenCalledWith('ord-stale', 0, 0);
+  });
+
+  it('publishes a cleared rider_id tracking event when releasing an offline pre-pickup rider', async () => {
+    const producer: DispatchProducer = {
+      enqueueDispatchOrder: vi.fn().mockResolvedValue(undefined),
+      enqueueOfferTimeout: vi.fn().mockResolvedValue(undefined),
+      close: vi.fn().mockResolvedValue(undefined),
+    };
+    const client = {
+      query: vi.fn(async (sql: string) => {
+        if (sql.includes('UPDATE orders')) {
+          return { rows: [{ id: 'ord-sse' }], rowCount: 1 };
+        }
+        return { rows: [], rowCount: 1 };
+      }),
+      release: vi.fn(),
+    };
+    const pool = {
+      query: vi.fn(async (sql: string) => {
+        if (sql.includes('FROM orders o')) {
+          return {
+            rows: [
+              {
+                id: 'ord-sse',
+                customer_id: 'cust-1',
+                restaurant_id: 'rest-1',
+                rider_id: null,
+                status: 'READY',
+                delivery_lat: 12.98,
+                delivery_lng: 77.6,
+                rest_lat: 12.97,
+                rest_lng: 77.59,
+                updated_at: new Date(),
+              },
+            ],
+            rowCount: 1,
+          };
+        }
+        return { rows: [{ id: 'ord-sse', rider_id: 'rider-offline' }], rowCount: 1 };
+      }),
+      connect: vi.fn().mockResolvedValue(client),
+    } as unknown as Pool;
+    const redis = {
+      zmscore: vi.fn().mockResolvedValue([String(Date.now() - 120_000)]),
+      del: vi.fn().mockResolvedValue(1),
+      publish: vi.fn().mockResolvedValue(1),
+    } as unknown as Redis;
+
+    const released = await releaseOfflinePrePickupOrders(pool, redis, producer, 60);
+    expect(released).toBe(1);
+    expect(redis.publish).toHaveBeenCalledWith(
+      'order:track:ord-sse',
+      expect.stringContaining('"rider_id":null'),
+    );
+  });
+
+  it('prioritizes unattempted READY orders over older unservable orders during sweep', async () => {
+    const producer: DispatchProducer = {
+      enqueueDispatchOrder: vi.fn().mockResolvedValue(undefined),
+      enqueueOfferTimeout: vi.fn().mockResolvedValue(undefined),
+      close: vi.fn().mockResolvedValue(undefined),
+    };
+    const client = {
+      query: vi.fn().mockResolvedValue({ rows: [], rowCount: 0 }),
+      release: vi.fn(),
+    };
+    const pool = {
+      query: vi.fn().mockResolvedValue({ rows: [{ id: 'ord-new-1' }], rowCount: 1 }),
+      connect: vi.fn().mockResolvedValue(client),
+    } as unknown as Pool;
+
+    await sweepUnassignedReadyOrders(pool, producer);
+
+    expect(pool.query).toHaveBeenCalledWith(
+      expect.stringContaining(`event_type = 'DISPATCH_NO_RIDER_AVAILABLE'`),
+    );
+    expect(pool.query).toHaveBeenCalledWith(expect.stringContaining('LIMIT 1000'));
+    expect(producer.enqueueDispatchOrder).toHaveBeenCalledWith('ord-new-1', 0, 0);
   });
 });

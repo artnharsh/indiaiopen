@@ -6,7 +6,10 @@ import { AppError } from '../../shared/errors/app-error.js';
 import { mapOrderRow, recordOrderEvent, type OrderServiceHooks } from '../orders/orders.service.js';
 import type { OrderRecord } from '../orders/orders.state-machine.js';
 import { findNearbyOnlineRiders, RIDERS_LAST_SEEN_KEY } from '../riders/riders.location.js';
-import { invalidateRiderTrackingCache } from '../tracking/tracking.service.js';
+import {
+  invalidateRiderTrackingCache,
+  publishOrderTrackingUpdate,
+} from '../tracking/tracking.service.js';
 import type { DispatchProducer } from './dispatch.queue.js';
 
 export function riderOffersKey(riderId: string): string {
@@ -269,6 +272,13 @@ export async function releaseOfflinePrePickupOrders(
     if (released) {
       releasedCount++;
       await invalidateRiderTrackingCache(redis, row.rider_id);
+      if (typeof redis.publish === 'function') {
+        await publishOrderTrackingUpdate(pool, redis, row.id, offlineSeconds, 'status').catch(
+          (err) => {
+            console.error('Failed to publish tracking update after offline rider release:', err);
+          },
+        );
+      }
       await producer.enqueueDispatchOrder(row.id, 0, 0);
     }
   }
@@ -322,8 +332,16 @@ export async function sweepUnassignedReadyOrders(
            AND doff.status = 'PENDING'
            AND doff.expires_at > NOW()
        )
-     ORDER BY o.ready_at ASC NULLS LAST, o.created_at ASC
-     LIMIT 200`,
+     ORDER BY
+       EXISTS (
+         SELECT 1
+         FROM order_events oe
+         WHERE oe.order_id = o.id
+           AND oe.event_type = 'DISPATCH_NO_RIDER_AVAILABLE'
+       ) ASC,
+       o.ready_at ASC NULLS LAST,
+       o.created_at ASC
+     LIMIT 1000`,
   );
 
   for (const row of res.rows) {

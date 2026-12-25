@@ -72,17 +72,17 @@
 - **Alternatives Considered**: Poll-only Postgres joins on `/offers` and every 5s GPS ping; single-core Node process.
 - **Reason**: Keeps Redis Pub/Sub subscribers safe under 100+ concurrent SSE connects (`ERR Can't execute 'info'` prevention), drops repeated polling/tracking DB reads to zero, removes polling delays for real-time rider clients while keeping `GET /api/riders/:id/offers` intact, and prevents Postgres connection exhaustion across clustered processes.
 
-## ADR-013: Same-Restaurant Batching Priority (Bonus)
+## ADR-013: `<= 1.0 km` Same-Restaurant Batching Priority (Bonus)
 
-- **Decision**: Extend `fast_dispatch_offer` (`migrations/007_batching_and_offline_idx.sql`, partial index `idx_orders_restaurant_batching`) to prioritize eligible nearby riders who already hold an `ACCEPTED` or `READY` order at the same `restaurant_id` ahead of unbatched riders (`ORDER BY (br.rider_id IS NULL) ASC, cand.dist_rank ASC`).
-- **Alternatives Considered**: Pure distance-only ordering ignoring existing active pickup stops; multi-stop route optimization across arbitrary restaurants.
-- **Reason**: Consolidates pickups from the same restaurant onto one rider with zero extra dispatch latency while strictly respecting `active_orders + pending_offers < capacity`. Deliberately scoped to same-restaurant batching rather than multi-stop ETA route optimization.
+- **Decision**: Extend `fast_dispatch_offer` (`migrations/007_batching_and_offline_idx.sql`, refined in `009_batching_distance_cap.sql` with `idx_orders_restaurant_batching`) to prioritize eligible nearby riders holding an `ACCEPTED` or `READY` order at the same `restaurant_id` ahead of unbatched riders **only when `cand.distance_km <= 1.0`** (`(br.rider_id IS NULL OR cand.distance_km > 1.0) ASC, cand.dist_rank ASC`).
+- **Alternatives Considered**: Unbounded batching priority across the full 5 km radius; multi-stop route optimization across arbitrary restaurants.
+- **Reason**: Unbounded batching allowed a rider 4.4 km away to beat a free rider 11 m from the restaurant, violating nearest-rider expectations. Capping batching priority at `1.0 km` consolidates nearby shared-restaurant pickups strictly within capacity without ever letting far batched riders jump the nearest free rider, while scoping clearly to same-restaurant pickup rather than multi-stop drop-off routing.
 
 ## ADR-014: Retry-Free Waiting Recovery & Pre-Pickup Offline Rider Release
 
-- **Decision**: Remove recursive delayed `dispatch-order` retry chaining in favor of single-event `recordNoRiderAvailable` (`WHERE NOT EXISTS`) plus periodic `DISPATCH_SWEEP_MS=2000` reconciliation, and add `releaseOfflinePrePickupOrders` (`idx_orders_ready_assigned`) to unassign `READY` (pre-pickup) orders whose rider's Redis `riders:last_seen` ping is absent or older than `RIDER_OFFLINE_SECONDS`.
-- **Alternatives Considered**: Chaining delayed BullMQ retries per waiting order; leaving pre-pickup `READY` orders stuck indefinitely when a rider disconnects.
-- **Reason**: Prevents exponential Redis delayed-job pile-up when demand exceeds supply, while automatically rescuing pre-pickup `READY` orders without risking duplicate food delivery on already `PICKED_UP` orders.
+- **Decision**: Remove recursive delayed `dispatch-order` retry chaining in favor of single-event `recordNoRiderAvailable` (`WHERE NOT EXISTS`, indexed by `idx_order_events_order_type`) plus periodic `DISPATCH_SWEEP_MS=2000` reconciliation (`LIMIT 1000`, sorting unattempted `READY` orders before previously attempted ones), and add `releaseOfflinePrePickupOrders` (`idx_orders_ready_assigned`) to unassign `READY` (pre-pickup) orders whose rider's Redis `riders:last_seen` ping is absent or older than `RIDER_OFFLINE_SECONDS`, cancelling their prior `ACCEPTED` offer and publishing a `status` SSE event clearing `rider_id`.
+- **Alternatives Considered**: Chaining delayed BullMQ retries per waiting order; fixed `LIMIT 200` oldest-first sweep; leaving pre-pickup `READY` orders stuck or omitting SSE notification on release.
+- **Reason**: Prevents exponential Redis delayed-job pile-up and large-backlog starvation (newer orders aren't blocked by >200 unservable older orders), while rescuing pre-pickup `READY` orders cleanly and immediately updating connected customer tracking streams without touching `PICKED_UP` food-in-transit orders.
 
 ## ADR-015: Managed `rediss://` TLS, Secret-Redacted Logs & Zero-Tool LLM Guard
 

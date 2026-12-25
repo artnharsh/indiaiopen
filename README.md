@@ -6,19 +6,19 @@ High-throughput order dispatch and real-time rider tracking backend built with *
 
 ## Feature Status
 
-| Requirement    | Description                                                                                                                                              | Status                                                                                 |
-| :------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------- |
-| **M1**         | JWT auth & RBAC (`customer`, `restaurant`, `rider`, `admin`), Zod validation, consistent `AppError` JSON envelope, OpenAPI `/docs`                       | Implemented & Tested                                                                   |
-| **M2**         | Order state machine (`PLACED → ACCEPTED → READY → PICKED_UP → DELIVERED` + `CANCELLED`) & idempotent `POST /api/orders` (`Idempotency-Key`)              | Implemented & Tested                                                                   |
-| **M3**         | High-frequency 5s rider GPS ingestion (`Redis GEOADD` + `ZSET last_seen`), 60s offline detection & pruning                                               | Implemented & Tested                                                                   |
-| **M4**         | Decoupled BullMQ async dispatch worker (`src/worker.ts`), 30s offer timeout cascade, zero double assignment & strict capacity enforcement                | Implemented & Tested                                                                   |
-| **M5**         | Live SSE tracking (`GET /api/orders/:id/track`) with Redis Pub/Sub & Haversine dynamic ETA                                                               | Implemented & Tested                                                                   |
-| **M6**         | Raw-body HMAC-SHA256 payment webhook (`POST /api/payments/webhook`), replay window, idempotent `payment_events`, payment-gated acceptance                | Implemented & Tested                                                                   |
-| **M7**         | Grounded AI support (`POST /api/support/ask`) via `@google/genai` tool calls + ops delay classifier (`GET /api/support/ops/delays`)                      | Implemented & Tested                                                                   |
-| **Eval Hooks** | Env-gated `POST /api/eval/actors`, `GET /api/riders/:id/offers`, `POST /api/payments/webhook`                                                            | Implemented & Tested                                                                   |
-| **G1**         | Integration test suite for dispatch races, accept/cancel lock order, retry backlog guard, batching, offline reassignment & timeout cascades              | 11/11 Passing (`43.53s` tests / `45.20s` runner)                                       |
-| **G2**         | 100-rider moving GPS & 200–300 order load simulator (`scripts/simulate.ts`)                                                                              | Verified (`300/300` in `3,967 ms`, `75.62 orders/sec`, `605.2 httpReq/sec`, `0` races) |
-| **Bonus**      | Env-toggleable Redis rate limiting (`RATE_LIMIT_ENABLED`, per-actor JWT keying) + same-restaurant batching priority (`007_batching_and_offline_idx.sql`) | Implemented & Tested                                                                   |
+| Requirement    | Description                                                                                                                                                       | Status                                                                                 |
+| :------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------- |
+| **M1**         | JWT auth & RBAC (`customer`, `restaurant`, `rider`, `admin`), Zod validation, consistent `AppError` JSON envelope, OpenAPI `/docs`                                | Implemented & Tested                                                                   |
+| **M2**         | Order state machine (`PLACED → ACCEPTED → READY → PICKED_UP → DELIVERED` + `CANCELLED`) & idempotent `POST /api/orders` (`Idempotency-Key`)                       | Implemented & Tested                                                                   |
+| **M3**         | High-frequency 5s rider GPS ingestion (`Redis GEOADD` + `ZSET last_seen`), 60s offline detection & pruning                                                        | Implemented & Tested                                                                   |
+| **M4**         | Decoupled BullMQ async dispatch worker (`src/worker.ts`), 30s offer timeout cascade, zero double assignment & strict capacity enforcement                         | Implemented & Tested                                                                   |
+| **M5**         | Live SSE tracking (`GET /api/orders/:id/track`) with Redis Pub/Sub & Haversine dynamic ETA                                                                        | Implemented & Tested                                                                   |
+| **M6**         | Raw-body HMAC-SHA256 payment webhook (`POST /api/payments/webhook`), replay window, idempotent `payment_events`, payment-gated acceptance                         | Implemented & Tested                                                                   |
+| **M7**         | Grounded AI support (`POST /api/support/ask`) via `@google/genai` tool calls + ops delay classifier (`GET /api/support/ops/delays`)                               | Implemented & Tested                                                                   |
+| **Eval Hooks** | Env-gated `POST /api/eval/actors`, `GET /api/riders/:id/offers`, `POST /api/payments/webhook`                                                                     | Implemented & Tested                                                                   |
+| **G1**         | Integration test suite for dispatch races, accept/cancel lock order, retry backlog guard, batching (`<= 1 km` cap), offline reassignment + SSE & timeout cascades | 12/12 Passing (`12.77s` tests / `13.85s` runner)                                       |
+| **G2**         | 100-rider moving GPS & 200–300 order load simulator (`scripts/simulate.ts`)                                                                                       | Verified (`300/300` in `4,382 ms`, `68.46 orders/sec`, `593.6 httpReq/sec`, `0` races) |
+| **Bonus**      | Env-toggleable Redis rate limiting (`RATE_LIMIT_ENABLED`, per-actor JWT keying) + `<= 1 km` same-restaurant batching priority (`007`, `009`)                      | Implemented & Tested                                                                   |
 
 ---
 
@@ -135,10 +135,10 @@ npm run typecheck
 npm run lint
 npm run build
 
-# Unit tests (9 files, 51 tests)
+# Unit tests (9 files, 53 tests)
 npm test
 
-# Integration race tests (11 tests; requires running Postgres + Redis)
+# Integration race tests (12 tests; requires running Postgres + Redis)
 npm run test:integration
 
 # Load simulator (default 200 orders, 100 moving riders; configurable)
@@ -160,7 +160,6 @@ SIM_ORDERS=300 SIM_RIDERS=100 SIM_DELIVERY_MS=5000 SIM_USE_STREAM=true npm run s
 
 ## AI Usage Log
 
-- **Architecture & Context Engineering**: Designed modular monolith boundaries, PostgreSQL constraints, Redis GEO/PubSub schemas, and `project-context/` (`00`–`11`) + `AGENTS.md` using AI-assisted planning before application coding.
-- **Incremental Implementation**: Built `M1`–`M7`, Bonus rate limiting, unit tests, integration race tests, and the load simulator commit-by-commit with human review at every checkpoint.
-- **Concurrency & Readiness Hardening**: Used live integration testing (`tests/integration/dispatch-races.integration.test.ts`, 11/11 tests) and adversarial audits to eliminate BullMQ colon/retry pile-up issues, enforce `orders`-first locking in `fast_accept_dispatch_offer` (`008_accept_lock_order.sql`), add single-RTT PL/pgSQL capacity guards, cancel prior `ACCEPTED` offers during pre-pickup offline reassignment, add same-restaurant batching priority, guard tracking `rider:idle` cache writes with `rider:cache_ver` Lua CAS, require `PAYMENT_WEBHOOK_SECRET` and isolate `ADMIN_SEED_PASSWORD`, scrub `?token=` query logs, add `rediss://` TLS SNI support, enforce AI `modelToolCalls > 0` + explicit status-phrase checks, and wire `.github/workflows/ci.yml`.
-- **Runtime AI Feature (`M7`)**: Uses `@google/genai` (`gemini-3.5-flash-lite`) strictly bound to read-only PostgreSQL/Redis tool calls so customer and ops answers remain grounded in live system state.
+- **Development & Architecture (Antigravity)**: Designed the modular monolith layout, PostgreSQL schemas/migrations, Redis GEO/PubSub tracking, BullMQ dispatch workers, test suites, simulator, and `project-context/` documentation iteratively with human-directed checkpoints, testing, and manual verification.
+- **Independent Audit & Bug Discovery (Claude)**: Audited the codebase across concurrency, empty-DB migrations, secret handling, batching distance limits, and SSE gaps — catching the `accept` vs `cancel` lock inversion deadlock, missing `ACCEPTED` offer cancellation on offline release, duplicate `005` migration, unbounded batching priority over closer free riders, and tracking `idle` cache race.
+- **Runtime AI Feature (`M7`)**: Uses `@google/genai` (`gemini-3.5-flash-lite`) bound to read-only PostgreSQL/Redis tool calls (`modelToolCalls > 0` + explicit status-phrase guard) so customer and ops answers remain grounded in live system state.

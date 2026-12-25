@@ -812,6 +812,93 @@ describe('G1 Integration Tests: Dispatch Races, Timeouts, Webhooks & Idempotency
     expect(evtRes.rows[0]?.metadata.batched).toBe(true);
   }, 15000);
 
+  it('does not let same-restaurant batching skip the nearest free rider when the batched rider is > 1 km away', async () => {
+    const { riders, restaurants, customers } = await seedActors(2, 1, 2, 2);
+    const farBatchedRider = riders[0]!;
+    const nearestFreeRider = riders[1]!;
+    const rest = restaurants[0]!;
+
+    // farBatchedRider starts near restaurant to accept ord1
+    await app.inject({
+      method: 'POST',
+      url: `/api/riders/${farBatchedRider.id}/location`,
+      headers: { authorization: `Bearer ${farBatchedRider.token}` },
+      payload: { lat: 12.9718, lng: 77.5946 },
+    });
+
+    const ord1 = (
+      await app.inject({
+        method: 'POST',
+        url: '/api/orders',
+        headers: {
+          authorization: `Bearer ${customers[0]!.token}`,
+          'idempotency-key': 'far-batch-1',
+        },
+        payload: { restaurant_id: rest.id, total: 350 },
+      })
+    ).json();
+    await payOrder(ord1.id, 350, 'evt_far_batch_1');
+    await app.inject({
+      method: 'POST',
+      url: `/api/orders/${ord1.id}/status`,
+      headers: { authorization: `Bearer ${rest.token}` },
+      payload: { status: 'READY' },
+    });
+
+    const offers1 = await waitForOffers(farBatchedRider.id, farBatchedRider.token);
+    expect(offers1).toHaveLength(1);
+    const acc1 = await app.inject({
+      method: 'POST',
+      url: `/api/riders/${farBatchedRider.id}/offers/${offers1[0]!.offer_id}/accept`,
+      headers: { authorization: `Bearer ${farBatchedRider.token}` },
+    });
+    expect(acc1.statusCode).toBe(200);
+
+    // Move farBatchedRider ~4.4 km away; place nearestFreeRider ~15 m from restaurant
+    await app.inject({
+      method: 'POST',
+      url: `/api/riders/${farBatchedRider.id}/location`,
+      headers: { authorization: `Bearer ${farBatchedRider.token}` },
+      payload: { lat: 13.011, lng: 77.5946 },
+    });
+    await app.inject({
+      method: 'POST',
+      url: `/api/riders/${nearestFreeRider.id}/location`,
+      headers: { authorization: `Bearer ${nearestFreeRider.token}` },
+      payload: { lat: 12.9717, lng: 77.5946 },
+    });
+
+    const ord2 = (
+      await app.inject({
+        method: 'POST',
+        url: '/api/orders',
+        headers: {
+          authorization: `Bearer ${customers[1]!.token}`,
+          'idempotency-key': 'far-batch-2',
+        },
+        payload: { restaurant_id: rest.id, total: 420 },
+      })
+    ).json();
+    await payOrder(ord2.id, 420, 'evt_far_batch_2');
+    await app.inject({
+      method: 'POST',
+      url: `/api/orders/${ord2.id}/status`,
+      headers: { authorization: `Bearer ${rest.token}` },
+      payload: { status: 'READY' },
+    });
+
+    const nearestOffers = await waitForOffers(nearestFreeRider.id, nearestFreeRider.token);
+    expect(nearestOffers).toHaveLength(1);
+    expect(nearestOffers[0]!.order_id).toBe(ord2.id);
+
+    const farOffersRes = await app.inject({
+      method: 'GET',
+      url: `/api/riders/${farBatchedRider.id}/offers`,
+      headers: { authorization: `Bearer ${farBatchedRider.token}` },
+    });
+    expect(farOffersRes.json().offers).toHaveLength(0);
+  }, 15000);
+
   it('releases pre-pickup READY order if assigned rider goes offline and re-dispatches to another rider', async () => {
     const { riders, restaurants, customers } = await seedActors(2, 1, 1, 1);
     const silentRider = riders[0]!;
@@ -863,8 +950,22 @@ describe('G1 Integration Tests: Dispatch Races, Timeouts, Webhooks & Idempotency
       payload: { lat: 12.9716, lng: 77.5946 },
     });
 
+    const sub = redis.duplicate({ enableAutoPipelining: false, enableReadyCheck: false });
+    const trackMessages: string[] = [];
+    await sub.subscribe(`order:track:${ord.id}`);
+    sub.on('message', (_chan, msg) => {
+      trackMessages.push(msg);
+    });
+
     const released = await releaseOfflinePrePickupOrders(pool, redis, producer, 60);
     expect(released).toBe(1);
+
+    await new Promise((r) => setTimeout(r, 100));
+    await sub.quit();
+    const statusEvt = trackMessages
+      .map((m) => JSON.parse(m) as { type: string; rider_id: string | null })
+      .find((m) => m.type === 'status' && m.rider_id === null);
+    expect(statusEvt).toBeDefined();
 
     const offers2 = await waitForOffers(backupRider.id, backupRider.token);
     expect(offers2).toHaveLength(1);

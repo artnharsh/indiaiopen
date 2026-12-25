@@ -2,7 +2,7 @@
 
 ## Immediate Next Steps
 
-1. **Commit Final Audit & Batching Checkpoint**: Commit all security, deadlock, tracking-race, offline-reassignment, and same-restaurant batching changes (`migrations/001`–`008` without duplicate `005`, `src/cluster.ts`, `.github/workflows/ci.yml`, tests, docs) and push to the public GitHub repository so GitHub Actions CI passes.
+1. **Commit Final Audit & Batching Checkpoint**: Commit all security, deadlock, `<= 1.0 km` batching cap (`009_batching_distance_cap.sql`), offline-release SSE, sweep backlog, and support prompt refinements (`migrations/001`–`009` without duplicate `005`, `src/cluster.ts`, `.github/workflows/ci.yml`, tests, docs) and push to the public GitHub repository so GitHub Actions CI passes.
 2. **Live Deployment & Final Submission Check**:
    - Confirm the GitHub repository is **public** and CI passes on `main`.
    - Deploy on a non-sleeping host with explicit `PAYMENT_WEBHOOK_SECRET=whsec_aiopen_r2_test`, private `ADMIN_SEED_PASSWORD`, strong `JWT_SECRET`, `ENABLE_EVAL_HOOKS=true`, `RATE_LIMIT_MAX=3000`, `AUTO_MIGRATE=true`, `PG_POOL_MAX=35`, `DISPATCH_SWEEP_MS=2000` (plus `ENABLE_EMBEDDED_WORKER=true` if single-container).
