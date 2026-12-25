@@ -104,4 +104,55 @@ describe('Env-Toggleable Rate Limiting (Bonus) & Root Info', () => {
 
     await app.close();
   });
+
+  it('separates unauthenticated IP rate-limit buckets via x-forwarded-for behind proxy', async () => {
+    const env = loadEnv({
+      NODE_ENV: 'test',
+      DATABASE_URL: 'postgres://tomato:tomato@localhost:5432/tomato_live',
+      REDIS_URL: 'redis://localhost:6379',
+      JWT_SECRET: 'test-jwt-secret-at-least-16-chars',
+      PAYMENT_WEBHOOK_SECRET: 'whsec_aiopen_r2_test',
+      RATE_LIMIT_ENABLED: 'true',
+      RATE_LIMIT_MAX: '2',
+      RATE_LIMIT_WINDOW_MS: '60000',
+    });
+
+    const pool = {
+      query: vi.fn().mockResolvedValue({ rows: [], rowCount: 0 }),
+    } as unknown as Pool;
+    const redis = { ping: vi.fn().mockResolvedValue('PONG') } as unknown as Redis;
+    const app = await buildApp({ env, pool, redis });
+
+    const r1 = await app.inject({
+      method: 'POST',
+      url: '/api/auth/login',
+      headers: { 'x-forwarded-for': '198.51.100.1' },
+      payload: { email: 'a@example.com', password: 'wrong' },
+    });
+    const r2 = await app.inject({
+      method: 'POST',
+      url: '/api/auth/login',
+      headers: { 'x-forwarded-for': '198.51.100.1' },
+      payload: { email: 'a@example.com', password: 'wrong' },
+    });
+    const r3 = await app.inject({
+      method: 'POST',
+      url: '/api/auth/login',
+      headers: { 'x-forwarded-for': '198.51.100.1' },
+      payload: { email: 'a@example.com', password: 'wrong' },
+    });
+    const otherIp = await app.inject({
+      method: 'POST',
+      url: '/api/auth/login',
+      headers: { 'x-forwarded-for': '198.51.100.2' },
+      payload: { email: 'b@example.com', password: 'wrong' },
+    });
+
+    expect(r1.statusCode).toBe(401);
+    expect(r2.statusCode).toBe(401);
+    expect(r3.statusCode).toBe(429);
+    expect(otherIp.statusCode).toBe(401);
+
+    await app.close();
+  });
 });

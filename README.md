@@ -16,8 +16,8 @@ High-throughput order dispatch and real-time rider tracking backend built with *
 | **M6**         | Raw-body HMAC-SHA256 payment webhook (`POST /api/payments/webhook`), replay window, idempotent `payment_events`, payment-gated acceptance                         | Implemented & Tested                                                                   |
 | **M7**         | Grounded AI support (`POST /api/support/ask`) via `@google/genai` tool calls + ops delay classifier (`GET /api/support/ops/delays`)                               | Implemented & Tested                                                                   |
 | **Eval Hooks** | Env-gated `POST /api/eval/actors`, `GET /api/riders/:id/offers`, `POST /api/payments/webhook`                                                                     | Implemented & Tested                                                                   |
-| **G1**         | Integration test suite for dispatch races, accept/cancel lock order, retry backlog guard, batching (`<= 1 km` cap), offline reassignment + SSE & timeout cascades | 12/12 Passing (`12.77s` tests / `13.85s` runner)                                       |
-| **G2**         | 100-rider moving GPS & 200–300 order load simulator (`scripts/simulate.ts`)                                                                                       | Verified (`300/300` in `4,382 ms`, `68.46 orders/sec`, `593.6 httpReq/sec`, `0` races) |
+| **G1**         | Integration test suite for dispatch races, accept/cancel lock order, retry backlog guard, batching (`<= 1 km` cap), offline reassignment + SSE & timeout cascades | 12/12 Passing (`12.82s` tests / `13.67s` runner)                                       |
+| **G2**         | 100-rider moving GPS & 200–300 order load simulator (`scripts/simulate.ts`)                                                                                       | Verified (`300/300` in `3,124 ms`, `96.03 orders/sec`, `736.6 httpReq/sec`, `0` races) |
 | **Bonus**      | Env-toggleable Redis rate limiting (`RATE_LIMIT_ENABLED`, per-actor JWT keying) + `<= 1 km` same-restaurant batching priority (`007`, `009`)                      | Implemented & Tested                                                                   |
 
 ---
@@ -94,7 +94,7 @@ High-throughput order dispatch and real-time rider tracking backend built with *
    # Or run multi-core HTTP + worker cluster in production:
    npm run build && npm run start:cluster
    ```
-   Or run the full stack in Docker Compose:
+   Or run the full stack in Docker Compose (`docker-compose.yml` for local, or `docker-compose.prod.yml` + `Caddyfile` for EC2 HTTPS):
    ```bash
    docker compose --profile full up --build
    ```
@@ -135,7 +135,7 @@ npm run typecheck
 npm run lint
 npm run build
 
-# Unit tests (9 files, 53 tests)
+# Unit tests (9 files, 54 tests)
 npm test
 
 # Integration race tests (12 tests; requires running Postgres + Redis)
