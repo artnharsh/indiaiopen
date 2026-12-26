@@ -4,21 +4,29 @@ High-throughput order dispatch and real-time rider tracking backend built with *
 
 ---
 
+## Live Deployment
+
+- **API Root**: [https://tomatolive.duckdns.org](https://tomatolive.duckdns.org)
+- **Swagger Docs**: [https://tomatolive.duckdns.org/docs](https://tomatolive.duckdns.org/docs)
+- **Health Check**: [https://tomatolive.duckdns.org/health](https://tomatolive.duckdns.org/health)
+
+---
+
 ## Feature Status
 
-| Requirement    | Description                                                                                                                                                       | Status                                                                                 |
-| :------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------- |
-| **M1**         | JWT auth & RBAC (`customer`, `restaurant`, `rider`, `admin`), Zod validation, consistent `AppError` JSON envelope, OpenAPI `/docs`                                | Implemented & Tested                                                                   |
-| **M2**         | Order state machine (`PLACED → ACCEPTED → READY → PICKED_UP → DELIVERED` + `CANCELLED`) & idempotent `POST /api/orders` (`Idempotency-Key`)                       | Implemented & Tested                                                                   |
-| **M3**         | High-frequency 5s rider GPS ingestion (`Redis GEOADD` + `ZSET last_seen`), 60s offline detection & pruning                                                        | Implemented & Tested                                                                   |
-| **M4**         | Decoupled BullMQ async dispatch worker (`src/worker.ts`), 30s offer timeout cascade, zero double assignment & strict capacity enforcement                         | Implemented & Tested                                                                   |
-| **M5**         | Live SSE tracking (`GET /api/orders/:id/track`) with Redis Pub/Sub & Haversine dynamic ETA                                                                        | Implemented & Tested                                                                   |
-| **M6**         | Raw-body HMAC-SHA256 payment webhook (`POST /api/payments/webhook`), replay window, idempotent `payment_events`, payment-gated acceptance                         | Implemented & Tested                                                                   |
-| **M7**         | Grounded AI support (`POST /api/support/ask`) via `@google/genai` tool calls + ops delay classifier (`GET /api/support/ops/delays`)                               | Implemented & Tested                                                                   |
-| **Eval Hooks** | Env-gated `POST /api/eval/actors`, `GET /api/riders/:id/offers`, `POST /api/payments/webhook`                                                                     | Implemented & Tested                                                                   |
-| **G1**         | Integration test suite for dispatch races, accept/cancel lock order, retry backlog guard, batching (`<= 1 km` cap), offline reassignment + SSE & timeout cascades | 12/12 Passing (`12.82s` tests / `13.67s` runner)                                       |
-| **G2**         | 100-rider moving GPS & 200–300 order load simulator (`scripts/simulate.ts`)                                                                                       | Verified (`300/300` in `3,124 ms`, `96.03 orders/sec`, `736.6 httpReq/sec`, `0` races) |
-| **Bonus**      | Env-toggleable Redis rate limiting (`RATE_LIMIT_ENABLED`, per-actor JWT keying) + `<= 1 km` same-restaurant batching priority (`007`, `009`)                      | Implemented & Tested                                                                   |
+| Requirement    | Description                                                                                                                                                       | Status                                                                                                  |
+| :------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------ |
+| **M1**         | JWT auth & RBAC (`customer`, `restaurant`, `rider`, `admin`), Zod validation, consistent `AppError` JSON envelope, OpenAPI `/docs`                                | Implemented & Tested                                                                                    |
+| **M2**         | Order state machine (`PLACED → ACCEPTED → READY → PICKED_UP → DELIVERED` + `CANCELLED`) & idempotent `POST /api/orders` (`Idempotency-Key`)                       | Implemented & Tested                                                                                    |
+| **M3**         | High-frequency 5s rider GPS ingestion (`Redis GEOADD` + `ZSET last_seen`), 60s offline detection & pruning                                                        | Implemented & Tested                                                                                    |
+| **M4**         | Decoupled BullMQ async dispatch worker (`src/worker.ts`), 30s offer timeout cascade, zero double assignment & strict capacity enforcement                         | Implemented & Tested                                                                                    |
+| **M5**         | Live SSE tracking (`GET /api/orders/:id/track`) with Redis Pub/Sub & Haversine dynamic ETA                                                                        | Implemented & Tested                                                                                    |
+| **M6**         | Raw-body HMAC-SHA256 payment webhook (`POST /api/payments/webhook`), replay window, idempotent `payment_events`, payment-gated acceptance                         | Implemented & Tested                                                                                    |
+| **M7**         | Grounded AI support (`POST /api/support/ask`) via `@google/genai` tool calls + ops delay classifier (`GET /api/support/ops/delays`)                               | Implemented & Tested                                                                                    |
+| **Eval Hooks** | Env-gated `POST /api/eval/actors`, `GET /api/riders/:id/offers`, `POST /api/payments/webhook`                                                                     | Implemented & Tested                                                                                    |
+| **G1**         | Integration test suite for dispatch races, accept/cancel lock order, retry backlog guard, batching (`<= 1 km` cap), offline reassignment + SSE & timeout cascades | 12/12 Passing (`12.82s` tests / `13.67s` runner)                                                        |
+| **G2**         | 100-rider moving GPS & 200–300 order load simulator (`scripts/simulate.ts`)                                                                                       | Verified (Local: `300/300` in `3.12s`, `96.03 orders/sec`; Live EC2: `300/300` in `88.9s` w/ 40s waves) |
+| **Bonus**      | Env-toggleable Redis rate limiting (`RATE_LIMIT_ENABLED`, per-actor JWT keying) + `<= 1 km` same-restaurant batching priority (`007`, `009`)                      | Implemented & Tested                                                                                    |
 
 ---
 
@@ -126,6 +134,47 @@ Use the returned `token` in `Authorization: Bearer <token>` headers for each rol
 
 ---
 
+## Verified Benchmarks
+
+- **Test Parameters**: `300` orders, `100` moving riders, `rider_capacity = 2` (`scripts/simulate.ts`, `concurrency=25`, `mode=poll-300ms`).
+- **Context Note**: Live EC2 includes internet TLS round-trip time plus sustained polling and GPS load across 40s simulated ride waves; Local Docker isolates raw dispatch engine and PostgreSQL `FOR UPDATE` throughput.
+
+### Run 1 — Live EC2 HTTPS (`https://tomatolive.duckdns.org`, `deliveryMs=40000`)
+
+- **Completion**: `300 / 300` orders delivered in `88.9s` (`88,914 ms`)
+- **Throughput**: `3.37 orders/sec` (bounded by two 40s delivery waves across 200 rider slots) · `218.2 HTTP req/sec` (`19,401` total requests: `15,500` offer polls, `1,800` GPS pings)
+- **Reliability**: `0` failed orders · `0` rate-limit (`429`) hits
+
+| Operation        | p50 (ms) | p95 (ms) |
+| :--------------- | -------: | -------: |
+| `offersPoll`     |     25.8 |    248.1 |
+| `locationPing`   |     35.4 |    174.4 |
+| `orderDeliver`   |     39.8 |    424.0 |
+| `paymentWebhook` |    176.3 |    355.2 |
+| `orderCreate`    |    167.8 |    782.7 |
+| `orderReady`     |    211.0 |    482.6 |
+| `orderPickup`    |    217.8 |    414.5 |
+| `offerAccept`    |    237.0 |    506.5 |
+
+### Run 2 — Local Docker (`localhost`, `deliveryMs=150`)
+
+- **Completion**: `300 / 300` orders delivered in `3.12s` (`3,124 ms`)
+- **Throughput**: `96.03 orders/sec` · `736.6 HTTP req/sec` (`2,301` total requests: `400` offer polls, `100` GPS pings)
+- **Reliability**: `0` double assignments · `0` capacity violations · `0` rate-limit (`429`) hits
+
+| Operation        | p50 (ms) | p95 (ms) |
+| :--------------- | -------: | -------: |
+| `offersPoll`     |     62.1 |    130.6 |
+| `locationPing`   |     26.3 |     95.5 |
+| `orderDeliver`   |     40.8 |     93.9 |
+| `paymentWebhook` |     29.6 |     87.8 |
+| `orderCreate`    |     42.2 |    146.5 |
+| `orderReady`     |     52.2 |    145.1 |
+| `orderPickup`    |     42.5 |     67.0 |
+| `offerAccept`    |     44.5 |     75.1 |
+
+---
+
 ## Testing & Simulator
 
 ```bash
@@ -145,6 +194,9 @@ npm run test:integration
 SIM_ORDERS=300 SIM_RIDERS=100 npm run sim
 SIM_ORDERS=300 SIM_RIDERS=100 SIM_USE_STREAM=true SIM_CONCURRENCY=50 npm run sim
 SIM_ORDERS=300 SIM_RIDERS=100 SIM_DELIVERY_MS=5000 SIM_USE_STREAM=true npm run sim
+
+# Remote HTTPS simulator run (realistic 40s waves)
+NODE_OPTIONS="--dns-result-order=ipv4first" SIM_BASE_URL=https://tomatolive.duckdns.org SIM_ORDERS=300 SIM_DELIVERY_MS=40000 SIM_TIMEOUT_MS=180000 npm run sim
 ```
 
 ---

@@ -18,10 +18,12 @@
   - Env-gated `POST /api/eval/actors`
   - Env-toggleable Redis rate limiting (`RATE_LIMIT_ENABLED`, per-actor JWT keying)
   - Public `GET /` landing info & `GET /health`
-- **Testing & Benchmarks (`G1`, `G2`)**:
-  - `tests/unit/*`: 9 test files, **54/54** unit tests passing (`1.96s`)
-  - `tests/integration/dispatch-races.integration.test.ts`: **12/12** real PostgreSQL/Redis/BullMQ concurrency & recovery tests passing (`12.82s` tests / `13.67s` runner, incl. 40 concurrent accept-vs-cancel races, `> 1 km` far-rider nearest priority check, and offline pre-pickup reassignment `200` + live tracking SSE event)
-  - `scripts/simulate.ts`: Verified `300` orders across `100` moving riders in **`3,124 ms` (`96.03 orders/sec`, `736.6 httpReq/sec`, `offerAccept p95: 75.1 ms`, `0` double assignments, `0` capacity violations, `0` rate-limit hits)**
+- **Testing & Benchmarks (`G1`, `G2`) & Live Deployment**:
+  - **Live EC2 HTTPS Deployment**: Live at `https://tomatolive.duckdns.org` (`/` API root, `/docs` Swagger UI, `/health` health check) behind Caddy TLS (`Caddyfile` + `docker-compose.prod.yml`, `trustProxy: true`, migrations `001`–`009`); verified `HTTP/2 200 {"status":"ok","postgres":"ok","redis":"ok"}`.
+  - **Remote Live EC2 Benchmark (`https://tomatolive.duckdns.org`, `deliveryMs=40000`)**: Verified `300/300` orders delivered across `100` moving riders (`capacity=2`) in **`88,914 ms` (`88.9s`, `3.37 orders/sec`, `218.2 HTTP req/sec`, `19,401` requests, `0` failed orders, `0` rate-limit hits)**.
+  - **Local Docker Benchmark (`localhost`, `deliveryMs=150`)**: Verified `300/300` orders delivered across `100` moving riders (`capacity=2`) in **`3,124 ms` (`3.12s`, `96.03 orders/sec`, `736.6 HTTP req/sec`, `2,301` requests, `offerAccept p95: 75.1 ms`, `0` double assignments, `0` capacity violations, `0` rate-limit hits)**.
+  - `tests/unit/*`: 9 test files, **54/54** unit tests passing.
+  - `tests/integration/dispatch-races.integration.test.ts`: **12/12** real PostgreSQL/Redis/BullMQ concurrency & recovery tests passing (`12.82s` tests / `13.67s` runner, incl. 40 concurrent accept-vs-cancel races, `> 1 km` far-rider nearest priority check, and offline pre-pickup reassignment `200` + live tracking SSE event).
 - **Competition-Readiness Audit Remediation & Same-Restaurant Batching (`007`, `008`, `009`, CI)**:
   - **Concurrency, Distance & Reassignment Fixes**: Added `migrations/009_batching_distance_cap.sql` capping same-restaurant batching preference at `<= 1.0 km` (`(br.rider_id IS NULL OR cand.distance_km > 1.0) ASC, cand.dist_rank ASC`) + `idx_order_events_order_type`, added `migrations/008_accept_lock_order.sql` (`orders`-first row lock inside `fast_accept_dispatch_offer` eliminating accept-vs-cancel deadlocks), removed duplicate `005` migration and verified `001`–`009`, updated `releaseOfflinePrePickupOrders` to cancel prior `ACCEPTED` offers AND publish a cleared-rider `status` SSE event to `order:track:{id}`, prioritized unattempted orders first with `LIMIT 1000` in `sweepUnassignedReadyOrders`, and added `rider:cache_ver:{id}` Lua CAS version guard preventing stale GPS pings from poisoning `rider:idle:{id}` during concurrent order acceptance.
   - **Security & Secret Hygiene**: Removed `PAYMENT_WEBHOOK_SECRET` hardcoded default from `src/config/env.ts` and separated `ADMIN_SEED_PASSWORD` (no public default; omitted from `README.md`) from `DEMO_USER_PASSWORD`.
@@ -44,12 +46,12 @@
 ## Session Handover
 
 1. **What was accomplished**:
-   - Fixed the final audit blockers: added `migrations/009_batching_distance_cap.sql` (`<= 1.0 km` cap on same-restaurant batching so distant batched riders never skip the nearest free rider + `idx_order_events_order_type`), added SSE tracking notification when `releaseOfflinePrePickupOrders` releases a dropped rider, prioritized unattempted `READY` orders first with `LIMIT 1000` in `sweepUnassignedReadyOrders`, added `trustProxy: true` in `src/shared/http/app.ts` + `docker-compose.prod.yml` + `Caddyfile` for Caddy reverse proxy deployment, updated `README.md` AI Usage Log, and verified **54/54** unit tests, **12/12** integration tests (`12.82s`), and `300/300` simulator (`3,124 ms`, `96.03 orders/sec`).
+   - Deployed Tomato Live with HTTPS on EC2 (`https://tomatolive.duckdns.org` via `Caddyfile` + `docker-compose.prod.yml` with `trustProxy: true`), verified migrations `001`–`009` and `/health`, ran the external `300`-order 40s-wave HTTPS simulator (`88,914 ms`, `0` failures, `0` rate-limit hits), and updated `README.md` with the Live Deployment links and Live EC2 vs. Local Docker Benchmark comparison tables.
 2. **What changed**:
-   - `migrations/009_batching_distance_cap.sql`, `Caddyfile`, `docker-compose.prod.yml` (created), `src/modules/dispatch/dispatch.service.ts`, `src/modules/support/support.service.ts`, `src/shared/http/app.ts`, `tests/unit/dispatch.test.ts`, `tests/unit/rate-limit.test.ts`, `tests/integration/dispatch-races.integration.test.ts`, `ARCHITECTURE.md`, `README.md`, and `project-context/*`.
+   - `README.md` (Live Deployment + Verified Benchmarks + remote `sim` command) and `project-context/*` (`06`, `07`, `10`), documenting the previously committed `Caddyfile`, `docker-compose.prod.yml`, `src/shared/http/app.ts` (`trustProxy: true`), and `tests/unit/rate-limit.test.ts` production stack.
 3. **Current implementation state**:
-   - Feature-complete, Prettier-formatted, typechecked, linted, built, verified (`001`–`009` applied, `54/54` unit tests, `12/12` integration tests, `300/300` simulator benchmark), with non-admin demo accounts seeded (`customer@tomato.local`, `restaurant@tomato.local`, `rider@tomato.local`).
+   - Feature-complete, live on HTTPS at `https://tomatolive.duckdns.org`, formatted, typechecked, linted, built, and verified across unit tests (`54/54`), integration tests (`12/12`), Local Docker benchmark (`3.12s`), and Live EC2 HTTPS benchmark (`88.9s`).
 4. **Known blockers**:
-   - None in codebase. Commit, push to GitHub, and live non-sleeping cloud deployment remain for submission.
+   - None in codebase. Only committing/pushing these `README.md` & `project-context/` documentation updates to `origin/main` remains.
 5. **What should happen next**:
-   - Commit this checkpoint, push to `origin/main` (verifying `.github/workflows/ci.yml`), deploy live on EC2/PaaS with explicit `PAYMENT_WEBHOOK_SECRET`, private `ADMIN_SEED_PASSWORD`, `ENABLE_EVAL_HOOKS=true`, `RATE_LIMIT_MAX=3000`, `AUTO_MIGRATE=true`, and add the verified live URL to `README.md`.
+   - Commit and push this checkpoint to `origin/main` (verifying `.github/workflows/ci.yml`), run `git pull` on EC2 if syncing `README.md`/docs locally on the instance, and verify `https://tomatolive.duckdns.org/docs` in an incognito window.
